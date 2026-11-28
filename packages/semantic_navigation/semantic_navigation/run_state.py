@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 import threading
 import time
 import uuid
 
 
 TERMINAL_STATES = frozenset({"SUCCEEDED", "CANCELED", "FAILED"})
+
+
+def remaining_distance_note(state: str, detail: str) -> str:
+    """Explain zero path feedback on failed goals without interpreting the pose frame."""
+    if state != "FAILED":
+        return ""
+    # The provider appends free-form planner logs after its feedback fields.
+    feedback = detail.partition("; nav2=")[0]
+    if re.search(r"(?:^|;\s*)distance_remaining=0(?:\.0+)?m(?=\s|;|$)", feedback):
+        return "导航失败。Nav2 反馈的剩余路径长度为 0 米，仅凭该反馈无法确定机器人距目标多远。"
+    return ""
 
 
 class SingleFlightError(RuntimeError):

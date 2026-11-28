@@ -54,6 +54,7 @@ from .run_state import (  # noqa: E402
     LifecycleBoundRunRegistry,
     RunSnapshot,
     SingleFlightError,
+    remaining_distance_note,
 )
 from .status_notifier import (  # noqa: E402
     LoopbackStatusNotifier,
@@ -906,6 +907,7 @@ def _run_detail(run: RunSnapshot) -> str:
             "lifecycle_revision": run.lifecycle_revision,
             "navigation_run_id": run.nav_run_id,
             "navigation_detail": run.navigation_detail,
+            "navigation_note": remaining_distance_note(run.remote_state, run.navigation_detail),
             "lifecycle_invalidated": run.invalidated,
             "invalidation_detail": run.invalidation_detail,
             "cancel_detail": run.cancel_detail,
@@ -933,6 +935,9 @@ def _run_status_message(run: RunSnapshot) -> str:
             f"{run.cancel_detail or run.invalidation_detail}; "
             f"provider={remote} ({terminal})"
         )
+    note = remaining_distance_note(run.remote_state, run.navigation_detail)
+    if note:
+        return f"{note} {run.navigation_detail}"
     return run.navigation_detail or run.state
 
 
