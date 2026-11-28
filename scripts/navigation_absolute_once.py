@@ -20,7 +20,9 @@ from typing import Iterator
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROTO_GEN = ROOT / "packages" / "semantic_navigation" / "rbnx-build" / "codegen" / "proto_gen"
+SEMANTIC_PACKAGE = ROOT / "packages" / "semantic_navigation"
+sys.path.insert(0, str(SEMANTIC_PACKAGE))
+PROTO_GEN = SEMANTIC_PACKAGE / "rbnx-build" / "codegen" / "proto_gen"
 sys.path.insert(0, str(PROTO_GEN))
 
 import grpc  # noqa: E402
@@ -28,6 +30,7 @@ import atlas_pb2  # noqa: E402
 import atlas_pb2_grpc  # noqa: E402
 import navigation_pb2  # noqa: E402
 import robonix_contracts_pb2_grpc as contracts_grpc  # noqa: E402
+from semantic_navigation.run_state import remaining_distance_note  # noqa: E402
 
 
 ATLAS_ENDPOINT = "127.0.0.1:50051"
@@ -229,11 +232,16 @@ def main() -> int:
             )
             if terminal is None:
                 raise RuntimeError("navigation remained non-terminal after cancel")
-        evidence["terminal"] = {
+        terminal_record = {
             "known": bool(terminal.known),
             "state": str(terminal.state),
             "detail": str(terminal.detail),
         }
+        note = remaining_distance_note(terminal.state, terminal.detail)
+        if note:
+            terminal_record["navigation_note"] = note
+            print(note, flush=True)
+        evidence["terminal"] = terminal_record
         evidence["status"] = "pass" if terminal.state == "SUCCEEDED" else "failed"
         return 0 if terminal.state == "SUCCEEDED" else 1
     except BaseException as error:

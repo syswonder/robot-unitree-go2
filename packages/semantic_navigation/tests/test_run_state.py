@@ -8,7 +8,32 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from semantic_navigation.run_state import LifecycleBoundRunRegistry, SingleFlightError
+from semantic_navigation.run_state import (
+    LifecycleBoundRunRegistry,
+    SingleFlightError,
+    remaining_distance_note,
+)
+
+
+class RemainingDistanceNoteTest(unittest.TestCase):
+    def test_failed_zero_path_feedback_reports_unknown_distance_to_goal(self) -> None:
+        detail = (
+            "aborted; distance_remaining=0.000m recoveries=5 last_pose=(1.250,2.500); "
+            "nav2=GridBased: failed to create plan with tolerance 0.20."
+        )
+        self.assertIn("仅凭该反馈无法确定机器人距目标多远", remaining_distance_note("FAILED", detail))
+
+    def test_explains_only_the_failed_provider_feedback_field(self) -> None:
+        for state, detail in (
+            ("SUCCEEDED", "succeeded; distance_remaining=0.000m"),
+            ("CANCELED", "canceled; distance_remaining=0.000m"),
+            ("RUNNING", "distance_remaining=0.000m"),
+            ("FAILED", "aborted; distance_remaining=0.001m recoveries=1"),
+            ("FAILED", "aborted; nav2=controller; distance_remaining=0.000m"),
+            ("FAILED", "aborted"),
+        ):
+            with self.subTest(state=state, detail=detail):
+                self.assertEqual(remaining_distance_note(state, detail), "")
 
 
 class LifecycleBoundRunRegistryTest(unittest.TestCase):
