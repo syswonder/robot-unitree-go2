@@ -55,6 +55,8 @@ preview mode. Use `./go2 client` in a second terminal. Only the existing
 The indoor Pilot is scoped to navigation and leaves the following standalone
 semantic deployment unchanged.
 
+受监督的室内导航默认[按需恢复经典步态](deploy/indoor/README.md#经典步态)。命令行、文字和语音共用同一套逻辑。只预览、手柄建图和启动服务都不会切换步态。升级后请重新构建底盘组件，原地图和点表可以继续用。
+
 ## Semantic voice navigation
 
 The supported semantic task shape is:

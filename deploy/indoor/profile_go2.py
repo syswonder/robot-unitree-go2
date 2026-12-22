@@ -111,6 +111,11 @@ def render(folder, kind, interface, mid="", supervised=False, client=False):
             allow_motion_state_marker_transitions=True,
         )
         env["GO2_INDOOR_HOLD_ZERO"] = "1"
+        gait = os.environ.get("GO2_INDOOR_CLASSIC_WALK", "auto")
+        if gait not in ("auto", "manual"):
+            raise ValueError("GO2_INDOOR_CLASSIC_WALK must be auto or manual")
+        if gait == "auto":
+            chassis["prepare_classic_walk"] = True
     else:
         chassis["allow_passive_state_marker_transitions"] = (
             len(env["GO2_ALLOWED_STATE_MARKERS"].split(",")) >= 2

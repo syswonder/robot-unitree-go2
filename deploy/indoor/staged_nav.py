@@ -27,7 +27,7 @@ class EndSession(Exception):
 class Chassis:
     def __init__(self, node, rclpy):
         from std_msgs.msg import String
-        from std_srvs.srv import SetBool
+        from std_srvs.srv import SetBool, Trigger
 
         self.node, self.rclpy = node, rclpy
         self.status = ""
@@ -37,6 +37,8 @@ class Chassis:
         )
         self.arm_client = node.create_client(SetBool, "/go2_chassis/arm")
         self.request_type = SetBool.Request
+        self.classic_type = Trigger
+        self.classic_client = None
 
     def status_cb(self, msg):
         self.status, self.seen = msg.data, monotonic()
@@ -60,6 +62,67 @@ class Chassis:
             raise RuntimeError(answer.message)
         return answer.message
 
+    def prepare_classic(self, tick, log, *, release=None):
+        """One explicit request at most, and only while the route owns the lock."""
+        if self.classic_client is None:
+            self.classic_client = self.node.create_client(
+                self.classic_type, "/go2_chassis/arm/prepare_classic"
+            )
+        phase = "arrival" if release is not None else "start"
+        expected = release
+        requested = False
+        started = monotonic()
+        end = started + 2.0
+        while monotonic() < end:
+            tick()  # Stop, disconnect and map health still apply before a request.
+            if monotonic() - self.seen > 1 or not self.status.startswith("DISARMED:"):
+                raise RuntimeError("底盘状态已变化或过期，已放弃切换步态。")
+            fields = dict(part.split("=", 1) for part in self.status.split("; ") if "=" in part)
+            epoch = fields.get("classic_epoch")
+            marker = fields.get("opaque_state_marker")
+            if not epoch or not epoch.isdecimal() or marker not in ("100", "2010"):
+                raise RuntimeError("未收到有效步态，已放弃切换。")
+            if expected is None:
+                expected = epoch
+            if int(epoch) < int(expected):
+                continue  # Status in flight before the disarm or mode response.
+            if epoch != expected:
+                raise RuntimeError("底盘已进入新的控制会话，已放弃切换步态。")
+            if marker == "2010" and fields.get("classic_walk") == "ready":
+                # On this Go2 the first disarmed report can still precede the
+                # firmware reset. Require a later report before claiming retention.
+                if release is not None and not requested and self.seen < started + 0.25:
+                    continue
+                log(
+                    "classic_ready", phase=phase, requested=requested, marker=2010,
+                    elapsed_s=round(monotonic() - started, 3),
+                )
+                return
+            if (
+                not requested
+                and marker == "100"
+                and fields.get("classic_walk") == "selectable"
+                and self.classic_client.service_is_ready()
+            ):
+                # Don't interpose logging or a user callback between the stop
+                # check and the request. The adapter also checks current state.
+                future = self.classic_client.call_async(self.classic_type.Request())
+                requested = True
+                log("classic_request", phase=phase, marker=100)
+                while not future.done():
+                    if monotonic() >= end:
+                        raise TimeoutError("经典步态请求未收到回执。")
+                    tick()
+                answer = future.result()
+                if (
+                    not answer.success or not answer.message.isdecimal()
+                    or int(answer.message) != int(expected) + 1
+                ):
+                    raise RuntimeError("经典步态请求未确认。 " + answer.message)
+                expected = answer.message
+                log("classic_ack", phase=phase, epoch=expected)
+        raise TimeoutError("未能确认静止状态下的经典步态 2010。")
+
     def check(self, expected):
         if monotonic() - self.seen > 1:
             raise RuntimeError("Chassis status is stale")
@@ -67,7 +130,12 @@ class Chassis:
             not self.status.startswith(expected + ":")
             or "opaque_state_marker=2010;" not in self.status
         ):
-            raise RuntimeError("Chassis guard or gait changed: " + self.status)
+            reason = self.status.partition(";")[0]
+            if "classic marker lost" in reason:
+                raise RuntimeError("行走中经典步态 2010 丢失，已请求停车并让出控制权。")
+            if "SportModeState" in reason:
+                raise RuntimeError("机器狗状态数据失效，已请求停车。")
+            raise RuntimeError("Chassis guard or gait changed: " + reason)
 
 
 class RPC:
@@ -299,6 +367,16 @@ class Trial:
         seconds = self.budget(len(via))
         self.tick()
         if not self.armed:
+            if "; classic_epoch=" in self.chassis.status:
+                try:
+                    self.chassis.prepare_classic(self.tick, self.log)
+                except EndSession:
+                    raise
+                except Exception as err:
+                    raise RuntimeError(
+                        f"{err} 未下发行走目标。请核对现场，必要时用手柄恢复 2010 后重新下发。"
+                    ) from err
+                self.tick()
             self.chassis.check("DISARMED")
             self.own_arm = True  # An arm request can take effect even when its response is lost.
             self.log("arm", reply=self.chassis.set_arm(True, self.tick))
@@ -357,12 +435,21 @@ class Trial:
                 raise RuntimeError("Nav2 goal ended: " + res.state)
         raise TimeoutError("Selected leg deadline elapsed")
 
-    def cleanup(self):
+    def cleanup(self, *, completed=False):
         errors = []
+        release = None
         # Stop the chassis before RPC cleanup. Never disarm another owner's trial.
         if self.own_arm:
             try:
-                self.log("disarm", reply=self.chassis.set_arm(False, self.spin))
+                reply = self.chassis.set_arm(False, self.spin)
+                self.armed = False
+                self.log("disarm", reply=reply)
+                if completed and not self.run_id and getattr(self, "pending_start", None) is None:
+                    _, sep, epoch = reply.rpartition("; classic_release=")
+                    if sep and epoch.isdecimal():
+                        release = epoch
+                    elif "; classic_epoch=" in self.chassis.status and not self.stop.is_set():
+                        self.log("classic_unconfirmed", phase="arrival", reason="no clean release")
             except Exception as err:
                 errors.append("disarm: " + str(err))
         if getattr(self, "pending_start", None) is not None:
@@ -390,7 +477,17 @@ class Trial:
             end = monotonic() + 2
             while not self.chassis.status.startswith("DISARMED:") and monotonic() < end:
                 self.spin()
+            if release is not None and not errors and not self.stop.is_set():
+                try:
+                    self.chassis.prepare_classic(self.tick, self.log, release=release)
+                except EndSession:
+                    self.log("classic_skipped", reason="operator stop or disconnect")
+                except Exception as exc:
+                    # The goal and stop succeeded. Report mode recovery separately.
+                    self.log("classic_unconfirmed", phase="arrival", reason=str(exc))
             self.log("final_chassis", status=self.chassis.status)
-            if not self.chassis.status.startswith("DISARMED:"):
+            if self.chassis.status.startswith("FAULT:"):
+                errors.append("底盘保护仍生效，请现场核对停车状态。")
+            elif not self.chassis.status.startswith("DISARMED:"):
                 errors.append("disarm could not be observed")
         return errors

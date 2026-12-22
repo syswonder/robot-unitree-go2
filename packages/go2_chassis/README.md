@@ -57,22 +57,43 @@ only after all motion gates and an explicit read-only-audited
 motion-enabled use.
 
 `SportModeState.error_code` is separate from `mode` in Unitree's public IDL.
-Zero is the only value accepted by default. A non-zero value may reach
-canonical state only when the operator explicitly lists that exact current
-value in `GO2_ALLOWED_STATE_MARKERS`; it remains an opaque firmware
-compatibility marker, not a claimed mode, healthy state, or RPC result. The
-first eligible value is bound for the session. Any later value change blocks
-canonical state and latches the motion guard, even if both values were listed.
-The only exception is an explicit
-`allow_passive_state_marker_transitions=true` deployment with
-`allow_motion=false`, `odom_source=external_verified`, and at least two
-reviewed non-zero markers; only transitions wholly inside that set remain
-eligible. If that one passive profile observes any other marker, it immediately
-pauses canonical odometry, TF, and IMU. It may resume only after one explicitly
-reviewed marker is observed continuously for at least `0.50 s` and five
-samples, with no sample gap over the `0.20 s` state-liveness ceiling.
-Motion-capable and ordinary passive deployments still require an explicit
-disarm/re-arm or reviewed restart, respectively.
+Zero is the only value accepted by default. Other values require an explicit
+`GO2_ALLOWED_STATE_MARKERS` allowlist. They are opaque, firmware-specific
+observations. The guard normally binds the first eligible value and latches a
+change. Two configurations support reviewed transitions.
+
+* `allow_passive_state_marker_transitions=true` requires motion disabled,
+  `external_verified` odometry and at least two reviewed non-zero markers.
+  An out-of-set observation pauses canonical odometry, TF and IMU. Recovery
+  requires one reviewed value for at least 0.50 s and five samples, with no
+  gap above the 0.20 s state-liveness ceiling.
+* `allow_motion_state_marker_transitions=true` requires the staged Nav2
+  profile, verified external odometry, one reviewed mode and precisely the
+  pair `100,2010`. This alone never sends a gait command.
+
+#### Indoor ClassicWalk selection
+
+The [indoor profile](../../deploy/indoor/README.md#经典步态) adds
+`prepare_classic_walk=true` only for attended execution. The chassis default
+is false. This option excludes the older `preserve_classic_walk` mode that
+requests ClassicWalk unconditionally on arm. No firmware setting is written.
+
+Only the attended adapter exposes a Trigger service below its arm service at
+`/prepare_classic`. The route owner may request selection once before arming
+and once after a confirmed clean release on normal arrival. The adapter
+checks for a disarmed guard, fresh zero input, verified odometry, and at
+least three consistent stationary SportModeState samples spanning 80 ms.
+The daemon only calls `ClassicWalk(true)` on the selectable marker `100`.
+A successful service response identifies the new observation epoch. The
+route and adapter both require fresh `2010` before arming. A transient `100`
+on an idle robot does not trigger a request. Losing `2010` during execution
+stops the run without automatic re-engagement.
+
+Ordinary Nav2 pauses use guarded zero velocity. On an active indoor
+connection the existing explicit disarm operation calls `StopMove` even
+after zero hold. It is sufficient to stop and release in one exchange.
+Failed acknowledgements retain stop retries and inhibit gait restoration.
+No cancellation, watchdog, fault, startup or shutdown handler selects a gait.
 
 The adapter accepts `/sportmodestate` as its primary state source and uses
 `/lf/sportmodestate` only after the primary stream becomes stale. Its default

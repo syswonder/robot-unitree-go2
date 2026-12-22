@@ -53,6 +53,7 @@ class Deployment(unittest.TestCase):
         for mode, mid in [("mapping", ""), ("continue", "a"), ("prebuild", "")]:
             data = self.render(mode, mid)
             self.assertFalse(self.config(data, "go2_chassis")["allow_motion"])
+            self.assertNotIn("prepare_classic_walk", self.config(data, "go2_chassis"))
             self.assertEqual(data["env"]["GO2_ALLOW_MOTION"], "0")
             self.assertEqual(data["env"]["GO2_SAFETY_ACK"], "")
             self.assertEqual(data["env"]["GO2_INDOOR_HOLD_ZERO"], "0")
@@ -118,6 +119,7 @@ class Deployment(unittest.TestCase):
         cfg = indoor.render(folder, "navigation", "lo", "floor1", client=True)
         self.assertEqual(cfg["system"]["liaison"]["listen"], "127.0.0.1:50081")
         self.assertFalse(self.config(cfg, "go2_chassis")["allow_motion"])
+        self.assertNotIn("prepare_classic_walk", self.config(cfg, "go2_chassis"))
         self.assertEqual(self.config(cfg, "indoor_pilot"), dict(map_id="floor1", execute=False))
         self.assertEqual(cfg["env"]["GO2_INDOOR_LOCAL_ASR"], "1")
         self.assertEqual(self.config(cfg, "speech")["speech_backend"], "custom")
@@ -189,6 +191,17 @@ class Deployment(unittest.TestCase):
             client = indoor.render(folder, "navigation", "lo", "floor1", True, True)
             self.assertTrue(self.config(client, "indoor_pilot")["execute"])
             self.assertEqual(self.config(client, "go2_chassis"), self.config(data, "go2_chassis"))
+            self.assertTrue(self.config(data, "go2_chassis")["prepare_classic_walk"])
+            os.environ["GO2_INDOOR_CLASSIC_WALK"] = "manual"
+            folder = self.folder / "manual"
+            folder.mkdir()
+            manual = indoor.render(folder, "navigation", "lo", "floor1", True)
+            self.assertNotIn("prepare_classic_walk", self.config(manual, "go2_chassis"))
+            self.assertEqual(manual["env"]["GO2_INDOOR_HOLD_ZERO"], "1")
+            os.environ["GO2_INDOOR_CLASSIC_WALK"] = "bad"
+            with self.assertRaisesRegex(ValueError, "auto or manual"):
+                self.render("navigation", "floor1", True)
+
 
     def test_commit_pins_and_private_descriptors(self):
         for key, value in SOURCES.items():

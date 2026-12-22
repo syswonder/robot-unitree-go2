@@ -101,6 +101,7 @@ _KNOWN_KEYS = {
     "allow_motion",
     "motion_profile",
     "preserve_classic_walk",
+    "prepare_classic_walk",
     "operator_present",
     "safety_ack",
     "allowed_modes",
@@ -368,6 +369,7 @@ class RuntimeConfig:
     allow_motion: bool
     motion_profile: str
     preserve_classic_walk: bool
+    prepare_classic_walk: bool
     allowed_modes: tuple[int, ...]
     allowed_state_markers: tuple[int, ...]
     allow_passive_state_marker_transitions: bool
@@ -517,6 +519,8 @@ class RuntimeConfig:
             )
         if self.allowed_state_markers:
             parameters["allowed_state_markers"] = markers
+        if self.prepare_classic_walk:
+            parameters["prepare_classic_walk"] = "true"
         argv = [str(executable), "--ros-args", "--params-file", str(params_file)]
         for name, value in parameters.items():
             # rcl's command-line parameter parser rejects a bare empty value
@@ -556,6 +560,8 @@ class RuntimeConfig:
             arguments.extend(("--motion-profile", self.motion_profile))
         if self.preserve_classic_walk:
             arguments.append("--preserve-classic-walk")
+        if self.prepare_classic_walk:
+            arguments.append("--prepare-classic-walk")
         return arguments
 
 
@@ -584,6 +590,9 @@ def normalize_config(
         config.get("preserve_classic_walk"),
         "preserve_classic_walk",
         False,
+    )
+    prepare_classic_walk = _boolean(
+        config.get("prepare_classic_walk"), "prepare_classic_walk", False
     )
     operator_present = _boolean(
         config.get("operator_present"), "operator_present", False
@@ -855,6 +864,13 @@ def normalize_config(
                 "external_verified odometry, one audited mode, and the exact "
                 "Classic marker allowlist {100,2010}"
             )
+    if prepare_classic_walk and (
+        not allow_motion_state_marker_transitions or preserve_classic_walk
+    ):
+        raise ConfigError(
+            "prepare_classic_walk requires the reviewed motion marker pair "
+            "and cannot be combined with preserve_classic_walk"
+        )
     robottrack_mode = env.get("GO2_ROBOTTRACK_MODE", "false").strip() == "true"
     staged_max_linear_x_mps = (
         ROBOTTRACK_MAX_VX_MPS if robottrack_mode else STAGED_NAV2_MAX_VX_MPS
@@ -1230,6 +1246,7 @@ def normalize_config(
         allow_motion=allow_motion,
         motion_profile=motion_profile,
         preserve_classic_walk=preserve_classic_walk,
+        prepare_classic_walk=prepare_classic_walk,
         allowed_modes=allowed_modes,
         allowed_state_markers=allowed_state_markers,
         allow_passive_state_marker_transitions=(

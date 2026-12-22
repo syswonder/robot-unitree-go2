@@ -138,6 +138,31 @@ class StagedNav2RuntimeConfigTest(unittest.TestCase):
         self.assertEqual(daemon[daemon.index("--max-wz") + 1], "0.4")
         self.assertEqual(daemon[daemon.index("--max-motion-ms") + 1], "0")
         self.assertNotIn("--preserve-classic-walk", daemon)
+        self.assertNotIn("--prepare-classic-walk", daemon)
+        self.assertNotIn("prepare_classic_walk:=true", adapter)
+
+    def test_classic_readback_only_for_reviewed_staged_navigation(self) -> None:
+        env = {"GO2_ALLOWED_MODES": "0", "GO2_ALLOWED_STATE_MARKERS": "100,2010"}
+        cfg = staged_config(
+            prepare_classic_walk=True, allow_motion_state_marker_transitions=True
+        )
+        runtime = normalize_config(cfg, env, ROOT)
+        adapter = runtime.adapter_argv(Path("/tmp/adapter"), Path("/tmp/params.yaml"))
+        daemon = runtime.daemon_argv(Path("/tmp/daemon"))
+        self.assertIn("prepare_classic_walk:=true", adapter)
+        self.assertIn("--prepare-classic-walk", daemon)
+        self.assertNotIn("--preserve-classic-walk", daemon)
+        for changes in (
+            dict(preserve_classic_walk=True), dict(allow_motion=False),
+            dict(allow_motion_state_marker_transitions=False),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ConfigError):
+                normalize_config(dict(cfg, **changes), env, ROOT)
+        for markers in ("100", "2010", "100,2010,1"):
+            with self.subTest(markers=markers), self.assertRaises(ConfigError):
+                normalize_config(cfg, dict(env, GO2_ALLOWED_STATE_MARKERS=markers), ROOT)
+        with self.assertRaises(ConfigError):
+            normalize_config(dict(first_motion_config(), prepare_classic_walk=True), env, ROOT)
 
     def test_classic_walk_preservation_is_explicit_and_reaches_both_processes(self) -> None:
         runtime = normalize_config(

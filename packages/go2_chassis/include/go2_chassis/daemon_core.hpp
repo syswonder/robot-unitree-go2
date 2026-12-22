@@ -29,6 +29,8 @@ struct DaemonConfig {
   // mode.  It stays opt-in so commissioning and no-motion profiles keep their
   // existing byte-for-byte command sequence.
   bool preserve_classic_walk{false};
+  // Only the separate, disarmed mode RPC. Never re-select during ARM.
+  bool prepare_classic_walk{false};
   float max_vx{0.05F};
   float max_vy{0.0F};
   float max_wz{0.0F};
@@ -125,10 +127,12 @@ class DaemonCore {
         return Reply(packet.sequence, HoldZero());
 
       case CommandOp::kRestoreClassicWalk:
-        if (!config_.allow_motion || !config_.preserve_classic_walk) {
+        if (!config_.allow_motion ||
+            !(config_.preserve_classic_walk ||
+              (config_.prepare_classic_walk && config_.repeatable_arm))) {
           return Reply(packet.sequence, ReplyCode::kMotionDisabled);
         }
-        // This mode command is intentionally a separate, post-disarm phase.
+        // This mode command is separate and only available while disarmed.
         // Never append it to StopMove or any fault/watchdog/disconnect path.
         if (armed_ || moving_ || faulted_ || stop_unconfirmed_) {
           return Reply(packet.sequence, ReplyCode::kFaultLatched);

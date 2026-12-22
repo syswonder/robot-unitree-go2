@@ -40,6 +40,7 @@ class Turn:
         self.result = ""
         self.status = "in_progress"
         self.progress = ""
+        self.gait_note = ""
 
     def update(self, message):
         self.progress = message
@@ -56,6 +57,12 @@ class Turn:
             self.update(f"已到达{data['name']}。")
         elif kind == "near":
             self.update(f"经过{data['name']}附近。")
+        elif kind == "classic_request":
+            self.update("正在切换到经典步态。")
+        elif kind == "classic_ready" and data["requested"]:
+            self.update("已确认经典步态 2010。")
+        elif kind == "classic_unconfirmed":
+            self.gait_note = "底盘已解除控制，未确认恢复到经典步态 2010。"
 
     def work(self, runner, args, targets):
         try:
@@ -77,6 +84,7 @@ class Turn:
                     if self.intent.through or len(self.intent.names) == 1
                     else f"已依次到达{'、'.join(self.arrivals)}，已结束导航。"
                 )
+                self.result += self.gait_note
         except Exception as exc:
             logging.exception("Indoor navigation stopped")
             self.status, self.result = "failed", f"导航中止。{exc}"

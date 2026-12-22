@@ -28,9 +28,11 @@
 #include "sensor_msgs/msg/imu.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "tf2_ros/transform_broadcaster.h"
 #include "unitree_go/msg/sport_mode_state.hpp"
 
+#include "go2_chassis/classic_walk.hpp"
 #include "go2_chassis/motion_timing.hpp"
 #include "go2_chassis/protocol.hpp"
 #include "go2_chassis/runtime_graph.hpp"
@@ -401,6 +403,14 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
           "external_verified odometry, one audited mode, and the exact "
           "Classic marker allowlist {100,2010}");
     }
+    prepare_classic_walk_ =
+        declare_parameter<bool>("prepare_classic_walk", false);
+    if (prepare_classic_walk_ &&
+        (!allow_motion_state_marker_transitions_ || preserve_classic_walk_)) {
+      throw std::runtime_error(
+          "prepare_classic_walk requires the audited marker pair without "
+          "unconditional ClassicWalk");
+    }
     state_marker_policy_ =
         std::make_unique<OpaqueFirmwareStateMarkerPolicy>(
             guard_config.allowed_state_markers,
@@ -563,6 +573,14 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
                std::shared_ptr<std_srvs::srv::SetBool::Response> response) {
           OnArmRequest(request->data, *response);
         });
+    if (prepare_classic_walk_) {
+      classic_service_ = create_service<std_srvs::srv::Trigger>(
+          arm_service_name_ + "/prepare_classic",
+          [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                 std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+            PrepareClassicWalk(*response);
+          });
+    }
     const auto control_period =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::duration<double>(control_period_sec_));
@@ -1010,6 +1028,12 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
     last_state_measurements_valid_ = valid;
     last_state_valid_ = state_valid;
     guard_->UpdateRobotState(receipt_sec, message.mode, state_valid);
+    if (prepare_classic_walk_) {
+      classic_.Observe(source_stamp, receipt_sec,
+                       state_valid ? message.error_code : 0U,
+                       std::hypot(message.velocity[0], message.velocity[1]),
+                       message.yaw_speed);
+    }
     if (state_marker_policy_->change_latched()) {
       // A remote/controller transition must never silently inherit an armed
       // session. The marker has no inferred semantics; only its unexpected
@@ -1416,6 +1440,50 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
     imu.linear_acceleration_covariance[8] = 0.10;
   }
 
+  using ClassicState = ClassicWalkReadback::State;
+
+  ClassicState ClassicReadback(double now_sec) const {
+    if (daemon_armed_ || !guard_->CanPrepareMode(now_sec) ||
+        !ExternalOdometryFresh(now_sec) || !has_previous_position_) {
+      return ClassicState::kWaiting;
+    }
+    return classic_.Get(now_sec);
+  }
+
+  void ResetClassicReadback() {
+    classic_.Reset(static_cast<std::uint64_t>(now().nanoseconds()));
+    ++classic_epoch_;
+  }
+
+  void PrepareClassicWalk(std_srvs::srv::Trigger::Response &response) {
+    // Recheck in the adapter's serialized callback, not just in the caller.
+    // No background timer, boot, stop or watchdog path invokes this RPC.
+    const auto state = ClassicReadback(SteadyNowSec());
+    if (state == ClassicState::kWaiting) {
+      response.message = "Expected fresh stationary disarmed Go2 state";
+      return;
+    }
+    bool acknowledged = true;
+    std::string error;
+    if (state == ClassicState::kSelectable) {
+      std::int32_t code = 0;
+      acknowledged =
+          ipc_->Exchange(CommandOp::kRestoreClassicWalk, {}, &code, &error);
+      ipc_->Close();
+    }
+    // If the operator has already selected 2010, skip the SDK call but
+    // still invalidate earlier observations for this request.
+    ResetClassicReadback();
+    if (!acknowledged) {
+      response.message = "ClassicWalk not acknowledged: " + error;
+      return;
+    }
+    // This acknowledges only the request. The owner must still observe
+    // a fresh 2010 from this epoch, independently checked again at arm.
+    response.success = true;
+    response.message = std::to_string(classic_epoch_);
+  }
+
   void OnArmRequest(bool arm,
                     std_srvs::srv::SetBool::Response &response) {
     if (!allow_motion_ || !motion_control_graph_initialized_) {
@@ -1446,6 +1514,11 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
             "fresh verified external odometry is required before arm";
         return;
       }
+      if (prepare_classic_walk_ && guard_->state() == GuardState::kDisarmed &&
+          ClassicReadback(SteadyNowSec()) != ClassicState::kReady) {
+        response.message = "ClassicWalk 2010 not confirmed at arm";
+        return;
+      }
       response.success = guard_->RequestArm(SteadyNowSec(), &message);
       if (response.success) {
         // Keep the historical diagnostic latch, but only the two
@@ -1466,6 +1539,10 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
     // never be reclassified as a clean ClassicWalk restoration.
     const bool clean_classic_walk_restore =
         guard_->state() != GuardState::kFault && !marker_change_pending;
+    const bool classic_release =
+        prepare_classic_walk_ && guard_->state() == GuardState::kArmed &&
+        daemon_armed_ && last_error_code_ == 2010U && !marker_change_pending &&
+        ExternalOdometryFresh(SteadyNowSec());
     bool marker_can_be_acknowledged = true;
     if (marker_change_pending) {
       if (!last_state_measurements_valid_) {
@@ -1518,6 +1595,14 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
     bool classic_walk_restored = !restore_classic_walk;
     const bool daemon_stopped = BestEffortDaemonDisarm(
         restore_classic_walk, &classic_walk_restored);
+    if (prepare_classic_walk_) {
+      ResetClassicReadback();
+      if (!daemon_stopped) {
+        guard_->ForceFault("stop/disarm acknowledgement missing");
+      } else if (classic_release && response.success) {
+        message += "; classic_release=" + std::to_string(classic_epoch_);
+      }
+    }
     if (!daemon_stopped) {
       response.success = false;
       message += "; daemon did not acknowledge, independent watchdog must stop it";
@@ -1556,6 +1641,10 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
       return;
     }
     if (decision.state != GuardState::kArmed) {
+      return;
+    }
+    if (prepare_classic_walk_ && last_error_code_ != 2010U) {
+      FailClosedCommissioningStop("classic marker lost; operator has priority");
       return;
     }
 
@@ -1655,6 +1744,11 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
       daemon_armed_ = false;
       return false;
     }
+    // ExplicitDisarm already calls the acknowledged StopMove on an armed
+    // connection, even after a zero hold. Avoid a second mode-resetting
+    // StopMove. Keep the two-step recovery on a reconnect or a missed ACK.
+    const bool combined_stop =
+        prepare_classic_walk_ && daemon_armed_ && ipc_->connected();
     if (!ipc_->connected()) {
       ipc_->Close();
       std::string connect_error;
@@ -1670,11 +1764,12 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
     std::int32_t reply_code = 0;
     bool stop_success = true;
     if (daemon_armed_) {
-      stop_success =
-          ipc_->Exchange(CommandOp::kStop, {}, &reply_code, &error);
+      const auto operation = combined_stop ? CommandOp::kDisarm : CommandOp::kStop;
+      stop_success = ipc_->Exchange(operation, {}, &reply_code, &error);
     }
     std::string disarm_error;
     const bool disarm_success =
+        (combined_stop && stop_success) ||
         ipc_->Exchange(CommandOp::kDisarm, {}, &reply_code, &disarm_error);
     std::string classic_walk_error;
     bool classic_walk_success = true;
@@ -1926,12 +2021,26 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
            << "; state_age_sec=" << state_age
            << "; source_stamp_status="
            << source_stamp_diagnostics_.latest_status();
+    if (prepare_classic_walk_) {
+      const auto gait = ClassicReadback(now_sec);
+      const char *readback = "waiting";
+      if (gait == ClassicState::kReady) {
+        readback = "ready";
+      } else if (gait == ClassicState::kSelectable) {
+        readback = "selectable";
+      }
+      stream << "; classic_epoch=" << classic_epoch_
+             << "; classic_walk=" << readback;
+    }
     state_message.data = stream.str();
     status_publisher_->publish(state_message);
   }
 
   bool allow_motion_{false};
   bool preserve_classic_walk_{false};
+  bool prepare_classic_walk_{false};
+  ClassicWalkReadback classic_;
+  std::uint64_t classic_epoch_{0};
   bool allow_passive_state_marker_transitions_{false};
   bool allow_motion_state_marker_transitions_{false};
   bool motion_control_graph_initialized_{false};
@@ -2014,6 +2123,7 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr
       cmd_vel_subscription_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr arm_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr classic_service_;
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;

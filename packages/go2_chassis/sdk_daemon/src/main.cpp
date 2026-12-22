@@ -86,6 +86,7 @@ struct Options {
   std::string network_interface;
   bool allow_motion{false};
   bool preserve_classic_walk{false};
+  bool prepare_classic_walk{false};
   std::string acknowledgement;
   std::string motion_profile{kFirstMotionProfile};
   std::uint64_t watchdog_ms{300U};
@@ -118,7 +119,7 @@ void PrintUsage(const char *program) {
          " --motion-ack GO2_PHYSICAL_MOTION_APPROVED"
          " [--motion-profile workstation-second-motion-corrected-v1|"
          "workstation-staged-nav2-corrected-v1]"
-         " [--preserve-classic-walk]"
+         " [--preserve-classic-walk|--prepare-classic-walk]"
          " --max-vx PROFILE_MAX --max-vy 0 --max-wz PROFILE_MAX"
          " --max-motion-ms PROFILE_MAX_MS]\n";
 }
@@ -174,6 +175,8 @@ Options ParseOptions(int argc, char **argv) {
       options.allow_motion = true;
     } else if (argument == "--preserve-classic-walk") {
       options.preserve_classic_walk = true;
+    } else if (argument == "--prepare-classic-walk") {
+      options.prepare_classic_walk = true;
     } else if (argument == "--motion-ack") {
       options.acknowledgement = require_value("--motion-ack");
     } else if (argument == "--motion-profile") {
@@ -240,6 +243,12 @@ Options ParseOptions(int argc, char **argv) {
       (!options.allow_motion || options.motion_profile != kStagedNav2Profile)) {
     throw std::runtime_error(
         "--preserve-classic-walk requires the staged Nav2 motion profile");
+  }
+  if (options.prepare_classic_walk &&
+      (!options.allow_motion || options.motion_profile != kStagedNav2Profile ||
+       options.preserve_classic_walk)) {
+    throw std::runtime_error(
+        "--prepare-classic-walk requires staged Nav2 without unconditional ClassicWalk");
   }
   return options;
 }
@@ -358,6 +367,7 @@ int Run(const Options &options, go2_chassis::ISportClient &client) {
   daemon_config.hold_navigation_zero =
       daemon_config.repeatable_arm && go2_chassis::IndoorZeroHoldRequested();
   daemon_config.preserve_classic_walk = options.preserve_classic_walk;
+  daemon_config.prepare_classic_walk = options.prepare_classic_walk;
   daemon_config.watchdog_ns = options.watchdog_ms * 1'000'000ULL;
   daemon_config.max_vx = options.max_vx;
   daemon_config.max_vy = options.max_vy;

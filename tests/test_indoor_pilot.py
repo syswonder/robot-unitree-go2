@@ -87,6 +87,21 @@ class Tasks(unittest.TestCase):
         self.assertIn("预览", self.last("帮助")[1])
         self.run.assert_not_called()
 
+    def test_arrival_does_not_imply_a_confirmed_gait_restore(self):
+        def arrive(args, targets, cancel, observe):
+            observe("classic_request", {"phase": "start"})
+            observe("classic_ready", {"requested": True})
+            observe("arrived", {"name": "A"})
+            observe("classic_unconfirmed", {"phase": "arrival"})
+            return 0
+
+        self.run.side_effect = arrive
+        rows = list(self.stream())
+        self.assertIn(("in_progress", "已确认经典步态 2010。"), rows)
+        self.assertEqual(rows[-1][0], "done")
+        self.assertIn("已到达终点A", rows[-1][1])
+        self.assertIn("未确认恢复", rows[-1][1])
+
     def test_cleanup_failure_is_reported_instead_of_success(self):
         self.run.side_effect = RuntimeError("release failed")
         with self.assertLogs(level="ERROR"):
