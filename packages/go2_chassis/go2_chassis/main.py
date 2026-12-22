@@ -100,10 +100,15 @@ def _spawn_runtime(runtime: RuntimeConfig) -> None:
     environment = runtime.process_env()
 
     if runtime.starts_sdk_daemon:
+        daemon_env = runtime.sdk_daemon_env(_daemon_binary)
+        if (runtime.motion_profile == STAGED_NAV2_PROFILE
+                and os.getenv("GO2_INDOOR_HOLD_ZERO") == "1"):
+            environment["GO2_INDOOR_HOLD_ZERO"] = "1"
+            daemon_env["GO2_INDOOR_HOLD_ZERO"] = "1"
         _processes.append(
             go2_chassis.spawn(
                 runtime.daemon_argv(_daemon_binary),
-                env=runtime.sdk_daemon_env(_daemon_binary),
+                env=daemon_env,
                 log="sdk-daemon.log",
                 cwd=_package_root,
             )
@@ -229,9 +234,16 @@ def initialize(config):
 @go2_chassis.on_shutdown
 def shutdown():
     """Stop adapter before daemon; the spawn registry is a second cleanup."""
-    global _runtime
+    global _runtime, _odom_endpoint
     _stop_processes()
     _runtime = None
+    # Release the ROS subscription and its executor while Driver(SHUTDOWN)
+    # is still running. This provider is the sole user of this process.
+    if _odom_endpoint is not None:
+        _odom_endpoint = None
+        from robonix_api.ros import RosBackend
+
+        RosBackend.get().shutdown()
     return Ok()
 
 

@@ -1569,7 +1569,7 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
       }
       daemon_armed_ = true;
       // ARM emits no Move. Preserve the stopped-output invariant so the next
-      // revalidated zero tick sends Ping instead of an unnecessary Stop RPC.
+      // revalidated zero tick sends Ping or the indoor zero target.
       last_output_stopped_ = true;
       // ARM can consume the full bounded 290 ms preflight budget. Never use
       // the state/command decision calculated before that wait to emit a
@@ -1618,6 +1618,13 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
       operation = CommandOp::kMove;
       velocity = decision.velocity;
       last_output_stopped_ = false;
+    } else if (motion_profile_ == kStagedNav2Profile && hold_navigation_zero_) {
+      // Reached only for ARMED with fresh command/state/odometry. Send zero
+      // velocity continuously during ordinary Nav2 pauses without resetting
+      // the operator-selected gait via StopMove. Fault/disarm/cancel paths
+      // above and in BestEffortDaemonDisarm retain acknowledged StopMove.
+      operation = CommandOp::kHoldZero;
+      last_output_stopped_ = true;
     } else if (!last_output_stopped_) {
       operation = CommandOp::kStop;
       last_output_stopped_ = true;
@@ -1974,6 +1981,7 @@ class Go2ChassisAdapterNode final : public rclcpp::Node {
   std::string sport_state_fallback_topic_;
   std::string cmd_vel_topic_;
   std::string motion_profile_;
+  const bool hold_navigation_zero_{IndoorZeroHoldRequested()};
   std::string odom_topic_;
   std::string external_odom_topic_;
   std::string imu_topic_;

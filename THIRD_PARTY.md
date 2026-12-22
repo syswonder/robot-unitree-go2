@@ -20,3 +20,19 @@ Both SDK-daemon CMake install rules copy these SDK/runtime license texts into
 `share/licenses/unitree_sdk2/` beside the installed image. Do not distribute a
 detached daemon binary or private DDS libraries without their corresponding
 license directory and this repository's `NOTICE`.
+
+## Optional indoor profile
+
+[Source pins](deploy/indoor/sources.json) identify each Git tree, including
+the Robonix IDL submodules. The [diffs](deploy/indoor/patches/) are Go2
+modifications dated 2026-12-22. Setup applies them only to private build
+trees and retains the original upstream files and notices there. The profile
+does not bundle compiled upstream services or SLAM libraries.
+
+| Source | Local change | Upstream notice |
+|---|---|---|
+| syswonder/robonix | CLI, Atlas, Soma and IDL tools built at the specified revision | MulanPSL-2.0, upstream LICENSE |
+| syswonder/service-map-rbnx | Host lifecycle, localization, web view and scan input | MulanPSL-2.0, package manifest and file headers |
+| syswonder/service-navigation-rbnx | Native executor shutdown and staged Go2 idle velocity handling | Apache-2.0, package manifest |
+| syswonder/service-pcld2lscan-rbnx | Converter lifecycle integration | Apache-2.0, package manifest |
+| SteveMacenski/slam_toolbox | Rotation admission and local continuation matches | Upstream LICENSE (LGPL 2.1) and individual notices. Mapper.cpp carries the SRI International 2010 LGPL 3.0-or-later notice. slam_toolbox_common.cpp retains notices from Simbe Robotics and Samsung Research America and its original license header. |

@@ -1,0 +1,192 @@
+--- a/nav2_wrapper/atlas_bridge.py
++++ b/nav2_wrapper/atlas_bridge.py
+@@ -908,8 +908,25 @@
+         log.warning("speed-limit reconnect refresh failed: %s", error)
+
+
++_ros_stop = threading.Event()
++_ros_worker = None
++
++
++def _stop_ros2_thread() -> None:
++    _ros_stop.set()
++    if _ros_worker and _ros_worker.is_alive():
++        _ros_worker.join(timeout=2.0)
++        if _ros_worker.is_alive():
++            log.error("nav executor did not stop within 2 s")
++
++
+ def _start_ros2_thread() -> None:
+     """Spin a rclpy node + ActionClient. Re-entrant: only acts once."""
++    global _ros_worker
++    if _ros_worker and _ros_worker.is_alive():
++        return
++    _ros_stop.clear()
++
+     def _run():
+         global _ros_node, _nav_action_client, _nav_action_ready
+         global _speed_publisher, _guard_speed_publisher
+@@ -918,7 +935,9 @@
+         from rclpy.action import ActionClient  # type: ignore
+         from rclpy.parameter import Parameter  # type: ignore
+
+-        rclpy.init(args=None)
++        # Service.run owns process signals, including SIGTERM on Driver shutdown.
++        from rclpy.signals import SignalHandlerOptions
++        rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
+         # use_sim_time must match nav2 / the TF tree (see _USE_SIM_TIME) so
+         # node.get_clock() — which timestamps goal poses — is on the same
+         # clock domain as the map->odom transform.
+@@ -962,16 +981,26 @@
+         log.info(
+             "rclpy node up; waiting on navigate_to_pose and speed-limit subscriber"
+         )
+-        while rclpy.ok():
+-            executor.spin_once(timeout_sec=0.05)
+-            # Drain goals queued by Navigate gRPC handler.
+-            while True:
+-                try:
+-                    gid, payload = _nav_queue.get_nowait()
+-                except queue.Empty:
+-                    break
+-                _dispatch_goal(node, gid, payload)
+-    threading.Thread(target=_run, daemon=True).start()
++        try:
++            while not _ros_stop.is_set() and rclpy.ok():
++                executor.spin_once(timeout_sec=0.05)
++                while not _ros_stop.is_set():
++                    try:
++                        gid, payload = _nav_queue.get_nowait()
++                    except queue.Empty:
++                        break
++                    _dispatch_goal(node, gid, payload)
++        finally:
++            _nav_action_ready = False
++            executor.shutdown(timeout_sec=1.0)
++            _nav_action_client.destroy()
++            node.destroy_node()
++            _nav_action_client = _ros_node = None
++            if rclpy.ok():
++                rclpy.shutdown()
++
++    _ros_worker = threading.Thread(target=_run, name="nav-ros", daemon=True)
++    _ros_worker.start()
+
+
+ def _wait_for_action(timeout_s: float) -> bool:
+@@ -1378,7 +1407,9 @@
+ def shutdown():
+     """INACTIVE/ACTIVE → TERMINATED. Tear the nav2 subprocess down so it
+     doesn't outlive the wrapper. Best-effort; never fails shutdown."""
++    _ros_stop.set()
+     _kill_nav2()
++    _stop_ros2_thread()
+     return Ok()
+
+
+@@ -1743,7 +1774,10 @@
+     """Blocking. Service.run() registers nav2 with atlas, serves the Driver
+     lifecycle + navigate/status/cancel gRPC/MCP, heartbeats, and dispatches
+     CMD_INIT/CMD_SHUTDOWN to the on_init / on_shutdown callbacks above."""
+-    nav.run()
++    try:
++        nav.run()
++    finally:
++        _stop_ros2_thread()
+     return 0
+
+
+--- a/nav2_wrapper/velocity_guard.py
++++ b/nav2_wrapper/velocity_guard.py
+@@ -117,6 +117,13 @@
+             max_linear_speed_mps * default_percentage / 100.0
+         )
+
++        # Only an explicitly supervised, private Go2 channel has one owner
++        # across goals. Ordinary/shared output must be silent when idle.
++        self._go2_idle_zero = (
++            os.getenv("GO2_INDOOR_HOLD_ZERO") == "1"
++            and output_topic == "/go2/staged_nav2/cmd_vel"
++            and not depth_topic
++        )
+         self._pub = self.create_publisher(Twist, output_topic, 10)
+         self.create_subscription(Twist, "/cmd_vel_guard_input", self._on_cmd, 20)
+         self.create_subscription(
+@@ -531,11 +538,16 @@
+
+     def _publish_latched_zero(self) -> None:
+         with self._lock:
+-            if not self._active_uuid:
+-                return
+-            self._check_depth()
+-            if self.guard.latched_reason:
+-                self._trip(self.guard.latched_reason)
++            if self._active_uuid:
++                self._check_depth()
++                if self.guard.latched_reason:
++                    self._trip(self.guard.latched_reason)
++                    return
++            # The staged Go2 adapter needs fresh zeroes before arm and while
++            # stopped between goals. Never refresh a stalled nonzero command.
++            if (self._go2_idle_zero and not self._fence_closed
++                    and self._last_cmd == (0.0, 0.0)):
++                self._pub.publish(Twist())
+
+
+ def main() -> None:
+--- a/test_rotation_guard.py
++++ b/test_rotation_guard.py
+@@ -188,6 +188,53 @@
+                     self.assertIsNone(node._trace)
+                     node._pub.publish.assert_not_called()
+                     node._cancel.call_async.assert_not_called()
++
++    def test_go2_staged_zero_only_on_explicit_dedicated_path_without_depth(self):
++        topic = "/go2/staged_nav2/cmd_vel"
++        for enabled, output, depth, expected in (
++            ("1", topic, "", True),
++            ("0", topic, "", False),
++            ("1", "/test/shared", "", False),
++            ("1", topic, "/test/depth", False),
++        ):
++            with self.subTest(enabled=enabled, output=output, depth=depth):
++                node = self._node(
++                    GO2_INDOOR_HOLD_ZERO=enabled,
++                    ROBONIX_VELOCITY_OUTPUT_TOPIC=output,
++                    ROBONIX_GUARD_DEPTH_TOPIC=depth,
++                )
++                node._publish_latched_zero()
++                if expected:
++                    self._assert_zero(node)
++                else:
++                    node._pub.publish.assert_not_called()
++
++    def test_go2_staged_zero_does_not_renew_nonzero_motion(self):
++        node = self._node(
++            GO2_INDOOR_HOLD_ZERO="1",
++            ROBONIX_VELOCITY_OUTPUT_TOPIC="/go2/staged_nav2/cmd_vel",
++            ROBONIX_GUARD_DEPTH_TOPIC="",
++        )
++        uuid = self._goal(node)
++        self._command(node)
++        self.assertGreater(node._last_cmd[0], 0)
++        node._pub.publish.reset_mock()
++        node._publish_latched_zero()
++        node._pub.publish.assert_not_called()
++        self._status(node, (uuid, self.status.STATUS_SUCCEEDED))
++        node._pub.publish.reset_mock()
++        node._publish_latched_zero()
++        self._assert_zero(node)
++
++    def test_go2_staged_zero_respects_closed_fence(self):
++        node = self._node(
++            GO2_INDOOR_HOLD_ZERO="1",
++            ROBONIX_VELOCITY_OUTPUT_TOPIC="/go2/staged_nav2/cmd_vel",
++            ROBONIX_GUARD_DEPTH_TOPIC="",
++        )
++        node._fence_closed = True
++        node._publish_latched_zero()
++        node._pub.publish.assert_not_called()
+
+     def test_idle_guard_does_not_overwrite_another_driver(self):
+         for after_goal in (False, True):

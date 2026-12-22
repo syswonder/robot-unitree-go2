@@ -80,6 +80,8 @@ PUBLISH_PERIOD_NS = 200_000_000
 MOTION_PUBLISH_PERIOD_NS = 100_000_000
 MOTION_CLOUD_MAX_CORRECTED_AGE_NS = 250_000_000
 PARENT_POLL_SECONDS = 0.05
+INPUT_SUBSCRIPTION_REBUILD_DELAY_NS = 3_000_000_000
+INPUT_SUBSCRIPTION_MAX_REBUILDS = 10
 MAX_FILE_BYTES = 64 * 1024
 RELAY_PROFILES = ("nomotion", "motion")
 AFFINE_MODEL_KEYS = frozenset(
@@ -778,6 +780,87 @@ class _FreshCloudRecoveryGate:
         return True
 
 
+class _InputSubscriptionStartup:
+    """Create the raw-cloud reader after discovery, with bounded retries.
+
+    Some RMW runs can expose an endpoint created during early node startup as
+    matched while never delivering data to it.  A reader created after this
+    node has discovered the writer receives the same stream normally.  Keep
+    the workaround local and bounded: defer the first reader until a writer is
+    visible, then rebuild it at a conservative interval while no callback has
+    arrived. A later radio interruption starts a new, bounded retry budget.
+    Recreating a reader does not reset the timestamp or publisher checks.
+    """
+
+    def __init__(
+        self,
+        rebuild_delay_ns: int = INPUT_SUBSCRIPTION_REBUILD_DELAY_NS,
+        max_rebuilds: int = INPUT_SUBSCRIPTION_MAX_REBUILDS,
+    ) -> None:
+        if (
+            not isinstance(rebuild_delay_ns, int)
+            or isinstance(rebuild_delay_ns, bool)
+            or rebuild_delay_ns <= 0
+        ):
+            raise ValueError("subscription rebuild delay must be positive")
+        if (
+            not isinstance(max_rebuilds, int)
+            or isinstance(max_rebuilds, bool)
+            or max_rebuilds < 0
+        ):
+            raise ValueError("subscription rebuild count must be nonnegative")
+        self.rebuild_delay_ns = rebuild_delay_ns
+        self.max_rebuilds = max_rebuilds
+        self.subscription_started_ns: int | None = None
+        self.rebuild_count = 0
+        self.last_receipt_ns: int | None = None
+
+    def next_action(
+        self,
+        publisher_count: int,
+        monotonic_ns: int,
+        subscription_exists: bool,
+    ) -> str | None:
+        if (
+            not isinstance(publisher_count, int)
+            or isinstance(publisher_count, bool)
+            or publisher_count < 0
+        ):
+            raise ValueError("publisher count must be nonnegative")
+        if (
+            not isinstance(monotonic_ns, int)
+            or isinstance(monotonic_ns, bool)
+            or monotonic_ns <= 0
+        ):
+            raise ValueError("subscription startup clock must be positive")
+        if not self.reader_silent(monotonic_ns) or publisher_count == 0:
+            return None
+        if not subscription_exists:
+            self.subscription_started_ns = monotonic_ns
+            return "create"
+        started_ns = self.subscription_started_ns
+        if started_ns is None:
+            raise RelayError("input subscription startup state is inconsistent")
+        if monotonic_ns < started_ns:
+            raise RelayError("input subscription startup clock regressed")
+        if (
+            self.rebuild_count < self.max_rebuilds
+            and monotonic_ns - started_ns >= self.rebuild_delay_ns
+        ):
+            self.rebuild_count += 1
+            self.subscription_started_ns = monotonic_ns
+            return "rebuild"
+        return None
+
+    def reader_silent(self, now_ns: int) -> bool:
+        return (self.last_receipt_ns is None or
+                now_ns - self.last_receipt_ns >= self.rebuild_delay_ns)
+
+    def observe_message(self, now_ns: int) -> None:
+        self.last_receipt_ns = now_ns
+        self.rebuild_count = 0
+
+
 class _Runtime:
     def __init__(
         self,
@@ -874,9 +957,9 @@ def run_ros(
             self._publisher = self.create_publisher(
                 PointCloud2, OUTPUT_TOPIC, corrected_qos
             )
-            self._subscription = self.create_subscription(
-                PointCloud2, INPUT_TOPIC, self._cloud, raw_qos
-            )
+            self._raw_qos = raw_qos
+            self._subscription = None
+            self._subscription_startup = _InputSubscriptionStartup()
             self._limiter = _PublishRateLimiter(contract.publish_period_ns)
             self._stamp_sequence = _CloudStampSequenceGuard()
             self._recovery = _FreshCloudRecoveryGate()
@@ -894,8 +977,36 @@ def run_ros(
                 runtime.latch_fault(
                     f"parent_guard_failed:{type(error).__name__}:{error}"
                 )
+                return
+            try:
+                self._refresh_input_subscription()
+            except Exception as error:
+                runtime.latch_fault(
+                    "input_subscription_failed:"
+                    f"{type(error).__name__}:{error}"
+                )
+
+        def _refresh_input_subscription(self) -> None:
+            if not self._subscription_startup.reader_silent(time.monotonic_ns()):
+                return
+            publishers = self.get_publishers_info_by_topic(INPUT_TOPIC)
+            action = self._subscription_startup.next_action(
+                len(publishers),
+                time.monotonic_ns(),
+                self._subscription is not None,
+            )
+            if action == "rebuild":
+                previous = self._subscription
+                if previous is None or not self.destroy_subscription(previous):
+                    raise RuntimeError("raw cloud subscription rebuild failed")
+                self._subscription = None
+            if action in {"create", "rebuild"}:
+                self._subscription = self.create_subscription(
+                    PointCloud2, INPUT_TOPIC, self._cloud, self._raw_qos
+                )
 
         def _cloud(self, message: Any) -> None:
+            self._subscription_startup.observe_message(time.monotonic_ns())
             if runtime.fault_reason is not None:
                 return
             try:
@@ -962,6 +1073,12 @@ def run_ros(
         if not added:
             raise RuntimeError("cloud relay could not join its executor")
         guard.check()
+        while context.ok() and node._subscription is None:
+            node._refresh_input_subscription()
+            if node._subscription is None:
+                executor.spin_once(timeout_sec=PARENT_POLL_SECONDS)
+        if not context.ok():
+            raise RuntimeError("cloud relay stopped before input discovery")
         ready_payload = {
             "schema": READY_SCHEMA,
             "session_id": contract.session_id,
