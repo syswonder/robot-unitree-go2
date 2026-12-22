@@ -212,6 +212,7 @@ export GO2_NETWORK_INTERFACE
 
 ## 排查与证据
 
+- 用 Ctrl+C 结束前台部署，等终端返回后再启动下一次。启动进程按顺序关闭各组件，正常退出不需要再开一个终端执行 `rbnx shutdown`。每次会话的 `shutdown.log` 记录退出码，仿真详情见 `boot.log`，实机详情见 `rbnx.log`。
 - `./go2 versions` 打印当前 Go2 提交及配套源码的完整版本。`./go2 doctor` 只查主机工具与构建结果。`./go2 status` 查看运行中的地图、位姿、建图面积和最近的检查点。
 - 首次编译失败先看最早的缺项。内存不足时降低并发。网络受限可用本地镜像。若系统不允许 Bubblewrap 创建命名空间，请使用支持用户命名空间的工作站，保留示例与实机的隔离。
 - 网页没有数据时，检查终端 A 打印的目录中的 `identity.log`、`stamp.log`、`state.log`、`cloud.log`、`rbnx.log`。校时证据在本仓库 `logs/go2-readonly/`。不要同时运行两个部署占用相同的网页、Atlas 或 ROS 资源。

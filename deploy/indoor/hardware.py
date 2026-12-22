@@ -12,6 +12,8 @@ from pathlib import Path
 
 import yaml
 
+from indoor_session import shutdown_boot
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -28,7 +30,7 @@ def run_session(manifest, calibration, session):
     children = []
     logs = []
     running = True
-    boot_started = False
+    boot = None
 
     def stop(*_):
         nonlocal running
@@ -142,8 +144,7 @@ def run_session(manifest, calibration, session):
             ],
         )
         ready("cloud")
-        launch("rbnx", ["rbnx", "boot", "--no-update-check", "-v", "-f", str(manifest)])
-        boot_started = True
+        boot = launch("rbnx", ["rbnx", "boot", "--no-update-check", "-v", "-f", str(manifest)])
         print(
             "Mapping UI when ready: http://127.0.0.1:8091 — chassis "
             + ("supervised, starts DISARMED" if supervised else "passive"),
@@ -157,19 +158,17 @@ def run_session(manifest, calibration, session):
     finally:
         # Stop the consumers before removing their corrected observations.
         try:
-            # rbnx stops each service, then Soma's providers, sequentially.
-            # Thirty seconds can interrupt it before Atlas/Soma teardown and
-            # orphan their separate process groups. This is an upper bound,
-            # not a required stabilization delay.
-            # Failed preparation never owns a boot. In particular, don't stop
-            # another deployment when a relay failed before our own boot.
-            if boot_started:
-                subprocess.run(["rbnx", "shutdown", "-f", str(manifest)], timeout=90, check=False)
+            if boot is not None:
+                shutdown_boot(boot, manifest)
+        except subprocess.CalledProcessError as exc:
+            print(f"Indoor shutdown failed: {exc}. See {session}/shutdown.log", flush=True)
         except subprocess.TimeoutExpired:
             print("rbnx shutdown timed out; terminating owned process groups", flush=True)
         except OSError as exc:
             print(f"rbnx shutdown unavailable: {exc}; terminating owned process groups", flush=True)
         for name, child in reversed(children):
+            if child is boot and child.poll() is not None:
+                continue
             # A failed group leader can leave its worker alive. The process
             # group was created by us, so clean it up even if the leader exited.
             try:

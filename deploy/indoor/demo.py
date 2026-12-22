@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
+from indoor_session import shutdown_boot
 from paths import home
 from preview import write_preview
 from profile_go2 import render
@@ -128,15 +129,7 @@ def stack_for(kind, mid="", session=None, *, client=False):
             wait_for(lambda: state().get("has_map"), [boot, feed])
             yield [boot, feed]
         finally:
-            if boot.poll() is None:
-                with open("shutdown.log", "w") as log:
-                    subprocess.run(
-                        ["rbnx", "shutdown"],
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        timeout=90,
-                        check=True,
-                    )
+            shutdown_boot(boot, folder / "robonix_manifest.yaml")
 
 
 def prepare_route(children, mid):
