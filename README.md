@@ -10,6 +10,33 @@ All non-DDS control/capability/audio/dashboard listeners are loopback-only.
 Scene and Mapping administration remain unavailable on public interfaces;
 remote viewing uses an authenticated SSH tunnel.
 
+## Indoor mapping and multi-goal navigation · 室内建图与多点导航
+
+**[中文部署与实机操作指南](deploy/indoor/README.md)** · 克隆这个仓库即可准备配套服务。
+先用隔离示例复现建图、自动检查点回退、换位置续建、局部重扫和多点导航，再连接自己的 Go2。
+
+On an Ubuntu 22.04 workstation with ROS 2 Humble and the
+[build prerequisites](deploy/indoor/README.md#主机准备), run from a fresh clone:
+
+```bash
+./go2 test
+./go2 doctor
+./go2 setup
+./go2 demo           # Map, save, relocalize, preview and navigate to three stops
+./go2 demo --full    # Also restore a checkpoint, extend and rebuild a region
+```
+
+The indoor profile stages pinned Robonix, scan conversion, **robonix.service.mapping**
+and **robonix.service.navigation** sources in a private build. Both demos run the
+real mapping and navigation services with synthetic observations in an isolated
+network. No robot is needed. For your own site, see the
+[hardware steps](deploy/indoor/README.md#实机建图) and [safety guide](docs/SAFETY.md).
+Record named map poses with `./go2 mark`. Use `./go2 plan` to preview an ordered
+route without enabling motion. This coordinate workflow does not require the
+optional semantic skill.
+
+## Semantic voice navigation
+
 The supported semantic task shape is:
 
 > “请带我去<已验证地标>” / “请带我回到地图起点”

@@ -355,6 +355,8 @@ int Run(const Options &options, go2_chassis::ISportClient &client) {
   daemon_config.allow_motion = options.allow_motion;
   daemon_config.repeatable_arm =
       options.motion_profile == kStagedNav2Profile;
+  daemon_config.hold_navigation_zero =
+      daemon_config.repeatable_arm && go2_chassis::IndoorZeroHoldRequested();
   daemon_config.preserve_classic_walk = options.preserve_classic_walk;
   daemon_config.watchdog_ns = options.watchdog_ms * 1'000'000ULL;
   daemon_config.max_vx = options.max_vx;

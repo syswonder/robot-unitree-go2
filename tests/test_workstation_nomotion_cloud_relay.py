@@ -570,6 +570,53 @@ class FreshCloudRecoveryGateTests(unittest.TestCase):
         self.assertTrue(gate.allow_fresh())
 
 
+class InputSubscriptionStartupTests(unittest.TestCase):
+    def test_waits_for_publisher_then_respects_rebuild_limit(self) -> None:
+        startup = cloud_relay._InputSubscriptionStartup(
+            rebuild_delay_ns=100,
+            max_rebuilds=1,
+        )
+        self.assertIsNone(startup.next_action(0, 1_000, False))
+        self.assertEqual(startup.next_action(1, 1_010, False), "create")
+        self.assertIsNone(startup.next_action(1, 1_109, True))
+        self.assertEqual(startup.next_action(1, 1_110, True), "rebuild")
+        self.assertIsNone(startup.next_action(1, 2_000, True))
+
+    def test_multiple_rebuilds_are_spaced_and_bounded(self) -> None:
+        startup = cloud_relay._InputSubscriptionStartup(
+            rebuild_delay_ns=100,
+            max_rebuilds=3,
+        )
+        self.assertEqual(startup.next_action(1, 1_000, False), "create")
+        self.assertIsNone(startup.next_action(1, 1_099, True))
+        self.assertEqual(startup.next_action(1, 1_100, True), "rebuild")
+        self.assertIsNone(startup.next_action(1, 1_199, True))
+        self.assertEqual(startup.next_action(1, 1_200, True), "rebuild")
+        self.assertEqual(startup.next_action(1, 1_300, True), "rebuild")
+        self.assertIsNone(startup.next_action(1, 2_000, True))
+        self.assertEqual(startup.rebuild_count, 3)
+
+    def test_recovery_after_radio_gap_preserves_a_bounded_retry_budget(self):
+        reader = cloud_relay._InputSubscriptionStartup(100, 1)
+        self.assertEqual(reader.next_action(1, 1_000, False), "create")
+        reader.observe_message(1_020)
+        self.assertIsNone(reader.next_action(1, 1_119, True))
+        self.assertIsNone(reader.next_action(0, 1_120, True))
+        self.assertEqual(reader.next_action(1, 1_121, True), "rebuild")
+        self.assertIsNone(reader.next_action(1, 5_000, True))
+        reader.observe_message(5_050)
+        self.assertIsNone(reader.next_action(1, 5_149, True))
+        self.assertEqual(reader.next_action(1, 5_150, True), "rebuild")
+
+    def test_invalid_clock_and_untracked_subscription(self):
+        reader = cloud_relay._InputSubscriptionStartup(100, 1)
+        with self.assertRaises(cloud_relay.RelayError):
+            reader.next_action(1, 100, True)
+        reader.next_action(1, 101, False)
+        with self.assertRaises(cloud_relay.RelayError):
+            reader.next_action(1, 100, True)
+
+
 class CloudRelayStaticSafetyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.relay_path = (
@@ -593,10 +640,17 @@ class CloudRelayStaticSafetyTests(unittest.TestCase):
         )
         self.assertEqual(
             self.relay_source.count(
-                "PointCloud2, INPUT_TOPIC, self._cloud, raw_qos"
+                "PointCloud2, INPUT_TOPIC, self._cloud, self._raw_qos"
             ),
             1,
         )
+        publisher_discovery = self.relay_source.index(
+            "self.get_publishers_info_by_topic(INPUT_TOPIC)"
+        )
+        input_subscription = self.relay_source.index(
+            "PointCloud2, INPUT_TOPIC, self._cloud, self._raw_qos"
+        )
+        self.assertLess(publisher_discovery, input_subscription)
         self.assertIn('if stream != "mid360_cloud"', self.stamp_source)
         self.assertNotIn(
             'corrected_message_copy(\n                    message, "mid360_cloud"',

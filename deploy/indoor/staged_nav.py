@@ -1,0 +1,335 @@
+"""Use Nav2's planner for previews and the navigation service for supervised goals."""
+
+import json
+import math
+import os
+import select
+import sys
+from threading import Event
+from time import monotonic, time
+
+from paths import home
+
+
+class EndSession(Exception):
+    pass
+
+
+class Chassis:
+    def __init__(self, node, rclpy):
+        from std_msgs.msg import String
+        from std_srvs.srv import SetBool
+
+        self.node, self.rclpy = node, rclpy
+        self.status = ""
+        self.seen = 0.0
+        self.subscription = node.create_subscription(
+            String, "/go2_chassis/status", self.status_cb, 10
+        )
+        self.arm_client = node.create_client(SetBool, "/go2_chassis/arm")
+        self.request_type = SetBool.Request
+
+    def status_cb(self, msg):
+        self.status, self.seen = msg.data, monotonic()
+
+    def set_arm(self, enabled, tick):
+        if not self.arm_client.service_is_ready():
+            raise RuntimeError("Chassis arm service unavailable")
+        request = self.request_type()
+        request.data = enabled
+        future = self.arm_client.call_async(request)
+        end = monotonic() + 5
+        while not future.done():
+            if monotonic() >= end:
+                raise TimeoutError("Chassis arm service did not answer")
+            tick()
+        answer = future.result()
+        if not answer.success:
+            raise RuntimeError(answer.message)
+        return answer.message
+
+    def check(self, expected):
+        if monotonic() - self.seen > 1:
+            raise RuntimeError("Chassis status is stale")
+        if (
+            not self.status.startswith(expected + ":")
+            or "opaque_state_marker=2010;" not in self.status
+        ):
+            raise RuntimeError("Chassis guard or gait changed: " + self.status)
+
+
+class RPC:
+    def __init__(self, stack):
+        import grpc
+        from robonix_api import ATLAS, Transport
+
+        root = home() / "services"
+        sys.path.insert(0, str(root / "service-navigation-rbnx/rbnx-build/codegen/proto_gen"))
+        import navigation_pb2 as pb
+        import robonix_contracts_pb2_grpc as rpc
+
+        self.pb = pb
+
+        def stub(suffix, cls):
+            ch = stack.enter_context(
+                ATLAS.connect_capability(
+                    consumer_id="indoor-supervised-navigation",
+                    provider_id="nav2",
+                    contract_id="robonix/service/navigation/navigate" + suffix,
+                    transport=Transport.GRPC,
+                )
+            )
+            return cls(stack.enter_context(grpc.insecure_channel(ch.endpoint)))
+
+        self.start = stub("", rpc.RobonixServiceNavigationNavigateStub).Navigate
+        self.read = stub(
+            "/status", rpc.RobonixServiceNavigationNavigateStatusStub
+        ).GetNavigationStatus
+        self.cancel = stub(
+            "/cancel", rpc.RobonixServiceNavigationNavigateCancelStub
+        ).CancelNavigation
+
+
+class Trial:
+    def __init__(self, node, args, stream):
+        import rclpy
+        from nav2_msgs.action import ComputePathToPose
+        from rclpy.action import ActionClient
+
+        self.node, self.args, self.stream = node, args, stream
+        self.spin = lambda: rclpy.spin_once(node, timeout_sec=0.04)
+        self.action_type = ComputePathToPose.Goal
+        self.planner = ActionClient(node, ComputePathToPose, "/compute_path_to_pose")
+        self.chassis = None if args.plan_only else Chassis(node, rclpy)
+        self.stdin_fd = None
+        self.buffer = b""
+        self.stop = Event()
+        self.reason = ""
+        self.own_arm = self.armed = False
+        self.rpc = None
+        self.run_id = ""
+        self.route_health = None
+        self.pending_start = None
+        self.number, self.planned = 0, None
+
+    def log(self, event, **data):
+        line = json.dumps(dict(time_unix_s=time(), event=event, **data), ensure_ascii=False)
+        self.stream.write(line + "\n")
+        self.stream.flush()
+        if event != "goal_status" or data.get("state") != "RUNNING":
+            summary = {
+                key: value for key, value in data.items() if key not in ("path_xy", "chassis")
+            }
+            print(event, json.dumps(summary, ensure_ascii=False), flush=True)
+
+    def interrupt(self, reason):
+        self.reason = reason
+        self.stop.set()
+
+    def poll_input(self):
+        # No blocking readline thread left behind when the last goal completes.
+        if self.stdin_fd is None or not select.select([self.stdin_fd], [], [], 0)[0]:
+            return
+        data = os.read(self.stdin_fd, 4096)
+        if not data:
+            self.interrupt("stdin closed")
+            return
+        *lines, self.buffer = (self.buffer + data).split(b"\n")
+        if any(line.strip().lower() in (b"stop", b"quit") for line in lines):
+            self.interrupt("operator stop")
+
+    def tick(self):
+        self.spin()
+        self.poll_input()
+        if self.stop.is_set():
+            raise EndSession(self.reason)
+        if self.armed:
+            self.chassis.check("ARMED")
+        if getattr(self, "route_health", None):
+            self.route_health()
+
+    def wait(self, future, limit):
+        end = monotonic() + limit
+        while not future.done():
+            if monotonic() >= end:
+                raise TimeoutError("Planner response timeout")
+            self.tick()
+        return future.result()
+
+    def checked_rpc(self, operation, request, *, timeout, start=False):
+        """Keep stop, chassis status and map checks active during a delayed gRPC response."""
+        self.tick()
+        pending = operation.future(request, timeout=timeout)
+        if start:
+            # If interrupted, disarm before waiting for the ID needed for cancellation.
+            self.pending_start = pending
+        try:
+            while not pending.done():
+                self.tick()
+        except BaseException:
+            if not start:
+                pending.cancel()
+            raise
+        result = pending.result()
+        if start:
+            self.pending_start = None
+        return result
+
+    def plan(self, target, start=None):
+        self.planned = None
+        if not self.planner.server_is_ready():
+            self.log("plan_refused", reason="planner action server unavailable")
+            return
+        goal = self.action_type()
+        goal.use_start = start is not None
+        if start is not None:
+            goal.start.header.frame_id = "map"
+            goal.start.header.stamp = self.node.get_clock().now().to_msg()
+            x0, y0, h0 = start
+            goal.start.pose.position.x, goal.start.pose.position.y = x0, y0
+            goal.start.pose.orientation.z, goal.start.pose.orientation.w = (
+                math.sin(h0 / 2),
+                math.cos(h0 / 2),
+            )
+        goal.planner_id = "GridBased"
+        goal.goal.header.frame_id = "map"
+        goal.goal.header.stamp = self.node.get_clock().now().to_msg()
+        x, y, yaw = target
+        pose = goal.goal.pose
+        pose.position.x, pose.position.y = x, y
+        pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        handle = self.wait(self.planner.send_goal_async(goal), 5)
+        if not handle.accepted:
+            self.log("plan_refused", reason="planner rejected goal", goal=target)
+            return
+        try:
+            result = self.wait(handle.get_result_async(), 10)
+        except BaseException:
+            handle.cancel_goal_async()
+            raise
+        path = [[p.pose.position.x, p.pose.position.y] for p in result.result.path.poses]
+        if result.status != 4 or not path or result.result.path.header.frame_id != "map":
+            self.log("plan_refused", status=result.status, goal=target)
+            return
+        self.number += 1
+        self.planned = target
+        self.log(
+            "plan",
+            number=self.number,
+            goal=target,
+            length_m=sum(math.dist(a, b) for a, b in zip(path, path[1:])),
+            path_xy=path,
+        )
+
+    def go(self, number, stack):
+        if self.chassis is None or self.planned is None or number != self.number:
+            self.log("go_refused", reason="plan-only session, expired plan or wrong number")
+            return
+        target, self.planned = self.planned, None
+        if self.rpc is None:
+            self.rpc = RPC(stack)
+        state = self.checked_rpc(
+            self.rpc.read, self.rpc.pb.GetNavigationStatus_Request(), timeout=2
+        )
+        if state.known and state.state not in ("SUCCEEDED", "FAILED", "CANCELED"):
+            raise RuntimeError("Another navigation run is active: " + state.detail)
+        self.tick()
+        if not self.armed:
+            self.chassis.check("DISARMED")
+            self.own_arm = True  # An arm request can take effect even when its response is lost.
+            self.log("arm", reply=self.chassis.set_arm(True, self.tick))
+            end = monotonic() + 10
+            while not self.chassis.status.startswith("ARMED:"):
+                if monotonic() >= end or self.chassis.status.startswith("FAULT:"):
+                    raise RuntimeError("Adapter did not reach ARMED: " + self.chassis.status)
+                self.tick()
+            self.chassis.check("ARMED")
+            self.armed = True
+        self.tick()
+        request = self.rpc.pb.Navigate_Request()
+        request.goal.header.frame_id = "map"
+        now = self.node.get_clock().now().to_msg()
+        request.goal.header.stamp.sec, request.goal.header.stamp.nanosec = now.sec, now.nanosec
+        x, y, yaw = target
+        request.goal.pose.position.x, request.goal.pose.position.y = x, y
+        request.goal.pose.orientation.z, request.goal.pose.orientation.w = (
+            math.sin(yaw / 2),
+            math.cos(yaw / 2),
+        )
+        self.log("goal_request", number=number, goal=target)
+        reply = self.checked_rpc(self.rpc.start, request, timeout=3, start=True)
+        if not reply.accepted or not reply.run_id:
+            raise RuntimeError("Nav2 did not accept the goal: " + reply.detail)
+        self.run_id = reply.run_id
+        self.log("goal_accepted", number=number, run_id=self.run_id)
+        end = monotonic() + self.args.leg_timeout
+        next_poll = 0.0
+        while monotonic() < end:
+            self.tick()
+            if monotonic() < next_poll:
+                continue
+            next_poll = monotonic() + 0.5
+            res = self.checked_rpc(
+                self.rpc.read,
+                self.rpc.pb.GetNavigationStatus_Request(run_id=self.run_id),
+                timeout=2,
+            )
+            self.log(
+                "goal_status",
+                number=number,
+                run_id=self.run_id,
+                state=res.state,
+                detail=res.detail,
+                chassis=self.chassis.status,
+            )
+            if not res.known:
+                raise RuntimeError("Nav2 no longer recognizes this run")
+            # Current status replies are keyed by the request; honor an echoed ID if provided.
+            if getattr(res, "run_id", self.run_id) != self.run_id:
+                raise RuntimeError("Mismatched navigation status")
+            if res.state == "SUCCEEDED":
+                self.run_id = ""
+                return
+            if res.state in ("FAILED", "CANCELED") and res.known:
+                self.run_id = ""  # Terminal, no active goal remains.
+            if res.state not in ("PENDING", "RUNNING"):
+                raise RuntimeError("Nav2 goal ended: " + res.state)
+        raise TimeoutError("Selected leg deadline elapsed")
+
+    def cleanup(self):
+        errors = []
+        # Stop the chassis before RPC cleanup. Never disarm another owner's trial.
+        if self.own_arm:
+            try:
+                self.log("disarm", reply=self.chassis.set_arm(False, self.spin))
+            except Exception as err:
+                errors.append("disarm: " + str(err))
+        if getattr(self, "pending_start", None) is not None:
+            # The original start RPC is bounded by its deadline. Never cancel a different run.
+            try:
+                reply = self.pending_start.result()
+                if reply.accepted and reply.run_id:
+                    self.run_id = reply.run_id
+                    self.log("late_goal_accepted", run_id=self.run_id)
+            except Exception as err:
+                errors.append("late start status unknown: " + str(err))
+            finally:
+                self.pending_start = None
+        if self.run_id:
+            try:
+                res = self.rpc.cancel(
+                    self.rpc.pb.CancelNavigation_Request(run_id=self.run_id), timeout=3
+                )
+                self.log("cancel", run_id=self.run_id, accepted=res.accepted, detail=res.detail)
+                if not res.accepted:
+                    errors.append("cancel refused: " + res.detail)
+            except Exception as err:
+                errors.append("cancel: " + str(err))
+        if self.own_arm:
+            end = monotonic() + 2
+            while not self.chassis.status.startswith("DISARMED:") and monotonic() < end:
+                self.spin()
+            self.log("final_chassis", status=self.chassis.status)
+            if not self.chassis.status.startswith("DISARMED:"):
+                errors.append("disarm could not be observed")
+        return errors

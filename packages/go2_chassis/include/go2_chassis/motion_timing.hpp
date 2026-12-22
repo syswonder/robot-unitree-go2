@@ -1,10 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "go2_chassis/protocol.hpp"
 
 namespace go2_chassis {
+
+// Only the indoor route deployment opts in. Commissioning and existing
+// navigation deployments retain the original stop behaviour.
+inline bool IndoorZeroHoldRequested() {
+  const char *flag = std::getenv("GO2_INDOOR_HOLD_ZERO");
+  return flag && std::strcmp(flag, "1") == 0;
+}
 
 // Cross-process timing contract for every motion-capable profile.
 //
@@ -44,6 +53,7 @@ inline constexpr std::int32_t MotionIpcReplyTimeoutMs(CommandOp operation) {
     case CommandOp::kArm:
       return kMotionArmIpcReplyTimeoutMs;
     case CommandOp::kMove:
+    case CommandOp::kHoldZero:
     case CommandOp::kStop:
     case CommandOp::kDisarm:
     case CommandOp::kRestoreClassicWalk:

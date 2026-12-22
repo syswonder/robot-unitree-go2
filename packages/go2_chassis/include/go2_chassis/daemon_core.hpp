@@ -24,6 +24,7 @@ struct DaemonConfig {
   // The long-running Nav2 profile may re-arm only after an explicit disarm;
   // all velocity limits and watchdogs remain identical on every arm.
   bool repeatable_arm{false};
+  bool hold_navigation_zero{false};
   // The persistent operator profile may request Unitree's official ClassicWalk
   // mode.  It stays opt-in so commissioning and no-motion profiles keep their
   // existing byte-for-byte command sequence.
@@ -109,6 +110,20 @@ class DaemonCore {
         }
         return Reply(packet.sequence, ReplyCode::kOk);
 
+      case CommandOp::kHoldZero:
+        // A healthy navigation pause is a zero velocity target, not a mode
+        // command. StopMove on the observed Go2 firmware leaves the operator's
+        // classic gait. Keep explicit stop, disarm, fault and watchdog paths
+        // on the acknowledged StopMove API regardless of this idle command.
+        if (!config_.allow_motion || !config_.repeatable_arm ||
+            !config_.hold_navigation_zero) {
+          return Reply(packet.sequence, ReplyCode::kMotionDisabled);
+        }
+        if (!armed_ || faulted_) {
+          return Reply(packet.sequence, ReplyCode::kNotArmed);
+        }
+        return Reply(packet.sequence, HoldZero());
+
       case CommandOp::kRestoreClassicWalk:
         if (!config_.allow_motion || !config_.preserve_classic_walk) {
           return Reply(packet.sequence, ReplyCode::kMotionDisabled);
@@ -169,7 +184,13 @@ class DaemonCore {
           return Reply(packet.sequence, ReplyCode::kLimitExceeded);
         }
         if (IsZeroVelocity(packet)) {
-          return Reply(packet.sequence, Stop(false));
+          // Slew-limited turns may cross zero even while the target is
+          // non-zero. Treat that crossing like a healthy navigation pause,
+          // otherwise a single kMove packet silently resets the gait.
+          return Reply(packet.sequence, config_.repeatable_arm &&
+                                            config_.hold_navigation_zero
+                                        ? HoldZero()
+                                        : Stop(false));
         }
         if (motion_start_ns_ == 0U) {
           motion_start_ns_ = now_ns;
@@ -245,6 +266,19 @@ class DaemonCore {
       return ReplyCode::kSdkError;
     }
     moving_ = true;
+    return ReplyCode::kOk;
+  }
+
+  ReplyCode HoldZero() {
+    if (sport_action_active_) {
+      FaultStop();
+      return ReplyCode::kFaultLatched;
+    }
+    if (client_.Move(0.0F, 0.0F, 0.0F) != 0) {
+      FaultStop();
+      return ReplyCode::kSdkError;
+    }
+    moving_ = false;
     return ReplyCode::kOk;
   }
 

@@ -1,0 +1,34 @@
+{
+  "robonix": {
+    "repo": "syswonder/robonix",
+    "commit": "c95ae5e06562d97c59b07af1350911791223b3fa"
+  },
+  "robonix/capabilities/lib/common_interfaces": {
+    "repo": "enkerewpo/common_interfaces",
+    "commit": "0ecd0f70791fe200f057b12bfc626beb21bad639"
+  },
+  "robonix/capabilities/lib/rcl_interfaces": {
+    "repo": "enkerewpo/rcl_interfaces",
+    "commit": "5afc90af2e217f83813935130bdfe74f46aa96bb"
+  },
+  "robonix/capabilities/lib/unique_identifier_msgs": {
+    "repo": "ros2/unique_identifier_msgs",
+    "commit": "27767cefcf8a80da44641dc208c57722c28aa11c"
+  },
+  "service-map-rbnx": {
+    "repo": "syswonder/service-map-rbnx",
+    "commit": "c133e4af253aa86db3a189825d1235c5606cebc4"
+  },
+  "service-navigation-rbnx": {
+    "repo": "syswonder/service-navigation-rbnx",
+    "commit": "7f5cf3fa4239dbc03733fcefe560d7a4d31f1bf8"
+  },
+  "service-pcld2lscan-rbnx": {
+    "repo": "syswonder/service-pcld2lscan-rbnx",
+    "commit": "cbc516518c315ba8590ec3bb1f382cd56371ede5"
+  },
+  "slam_toolbox": {
+    "repo": "SteveMacenski/slam_toolbox",
+    "commit": "8293d21fe5c816d0405e0cc1f3eb46c70659c267"
+  }
+}

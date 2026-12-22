@@ -202,6 +202,7 @@ void TestMotionIpcTimingContract() {
 
   assert(MotionIpcReplyTimeoutMs(CommandOp::kArm) == 290);
   assert(MotionIpcReplyTimeoutMs(CommandOp::kMove) == 190);
+  assert(MotionIpcReplyTimeoutMs(CommandOp::kHoldZero) == 190);
   assert(MotionIpcReplyTimeoutMs(CommandOp::kStop) == 190);
   assert(MotionIpcReplyTimeoutMs(CommandOp::kDisarm) == 190);
   assert(MotionIpcReplyTimeoutMs(CommandOp::kRestoreClassicWalk) == 190);
@@ -1000,6 +1001,124 @@ void TestDaemonDefenseInDepthAndWatchdog() {
   assert(failed_stop_daemon.faulted());
 }
 
+void TestNavigationZeroHoldPreservesEmergencyStops() {
+  using go2_chassis::CommandOp;
+  using go2_chassis::ReplyCode;
+  constexpr std::uint64_t now = 7'000'000'000ULL;
+  go2_chassis::DaemonConfig config;
+  config.allow_motion = true;
+  config.repeatable_arm = true;
+  config.max_motion_ns = 0U;
+  config.hold_navigation_zero = true;
+  const auto arm = go2_chassis::MakeCommand(CommandOp::kArm, 1U, now,
+                                           100'000'000ULL);
+  const auto move = go2_chassis::MakeCommand(CommandOp::kMove, 2U, now + 1U,
+                                            100'000'000ULL, 0.04F);
+  const auto hold = go2_chassis::MakeCommand(CommandOp::kHoldZero, 3U, now + 2U,
+                                            100'000'000ULL);
+  const auto ok = static_cast<std::int32_t>(ReplyCode::kOk);
+  for (const auto ending : {CommandOp::kStop, CommandOp::kDisarm,
+                            CommandOp::kPing}) {
+    FakeSportClient client;
+    go2_chassis::DaemonCore daemon(config, client);
+    assert(daemon.Handle(arm, now).code == ok);
+    assert(daemon.Handle(move, now + 1U).code == ok);
+    assert(daemon.moving());
+    assert(daemon.Handle(hold, now + 2U).code == ok);
+    assert(client.move_calls == 2);
+    assert(client.vx == 0.0F && client.vy == 0.0F && client.wz == 0.0F);
+    assert(client.stop_calls == 0 && client.classic_walk_calls == 0);
+    assert(daemon.armed() && !daemon.moving());
+    // Holding zero never disables the independent daemon watchdog.
+    if (ending == CommandOp::kPing) {
+      assert(daemon.CheckWatchdog(now + 2U + config.watchdog_ns + 1U));
+      assert(!daemon.armed() && daemon.faulted());
+    } else {
+      const auto end = go2_chassis::MakeCommand(ending, 4U, now + 3U,
+                                               100'000'000ULL);
+      assert(daemon.Handle(end, now + 3U).code == ok);
+      assert(daemon.armed() == (ending == CommandOp::kStop));
+    }
+    assert(client.stop_calls == 1);
+  }
+  FakeSportClient client;
+  go2_chassis::DaemonCore daemon(config, client);
+  assert(daemon.Handle(hold, now + 2U).code ==
+         static_cast<std::int32_t>(ReplyCode::kNotArmed));
+  assert(client.move_calls == 0);
+  // Use a fresh sequence after the rejected pre-arm request.
+  auto fresh_arm = arm;
+  fresh_arm.sequence = 4U;
+  go2_chassis::Seal(fresh_arm);
+  assert(daemon.Handle(fresh_arm, now + 3U).code == ok);
+  auto malformed = go2_chassis::MakeCommand(CommandOp::kHoldZero, 5U, now + 4U,
+                                           100'000'000ULL, 0.01F);
+  assert(daemon.Handle(malformed, now + 4U).code ==
+         static_cast<std::int32_t>(ReplyCode::kMalformed));
+  assert(client.move_calls == 0);
+  auto fresh_hold = go2_chassis::MakeCommand(CommandOp::kHoldZero, 6U, now + 5U,
+                                            100'000'000ULL);
+  client.move_result = -1;
+  client.stop_result = -1;
+  assert(daemon.Handle(fresh_hold, now + 5U).code ==
+         static_cast<std::int32_t>(ReplyCode::kSdkError));
+  assert(!daemon.armed() && daemon.faulted() && daemon.stop_unconfirmed());
+  assert(client.stop_calls == 1);
+  client.stop_result = 0;
+  assert(daemon.CheckWatchdog(now + 6U));
+  assert(client.stop_calls == 2 && !daemon.stop_unconfirmed());
+
+  FakeSportClient disconnected_client;
+  go2_chassis::DaemonCore disconnected(config, disconnected_client);
+  assert(disconnected.Handle(arm, now).code == ok);
+  assert(disconnected.Handle(hold, now + 2U).code == ok);
+  disconnected.OnDisconnect();
+  assert(disconnected_client.stop_calls == 1 && !disconnected.armed());
+
+  FakeSportClient passive_client;
+  config.allow_motion = false;
+  go2_chassis::DaemonCore passive(config, passive_client);
+  assert(passive.Handle(hold, now + 2U).code ==
+         static_cast<std::int32_t>(ReplyCode::kMotionDisabled));
+  assert(passive_client.move_calls == 0 && passive_client.stop_calls == 0);
+  config.allow_motion = true;
+  config.repeatable_arm = false;
+  go2_chassis::DaemonCore commissioning(config, passive_client);
+  assert(commissioning.Handle(arm, now).code == ok);
+  assert(commissioning.Handle(hold, now + 2U).code ==
+         static_cast<std::int32_t>(ReplyCode::kMotionDisabled));
+  assert(passive_client.move_calls == 0);
+
+  // A slew-limited sign reversal may send kMove with a tiny residual yaw.
+  // It must share the zero-hold path, not issue an implicit StopMove.
+  config.repeatable_arm = true;
+  config.max_wz = 0.15F;
+  FakeSportClient crossing_client;
+  go2_chassis::DaemonCore crossing(config, crossing_client);
+  assert(crossing.Handle(arm, now).code == ok);
+  const auto zero_crossing = go2_chassis::MakeCommand(
+      CommandOp::kMove, 2U, now + 1U, 100'000'000ULL, 0.0F, 0.0F, -1e-17F);
+  assert(crossing.Handle(zero_crossing, now + 1U).code == ok);
+  assert(crossing_client.move_calls == 1 && crossing_client.stop_calls == 0);
+  assert(crossing_client.wz == 0.0F && crossing.armed());
+  // A normal staged deployment also keeps the original behaviour by default.
+  config.hold_navigation_zero = false;
+  FakeSportClient default_client;
+  go2_chassis::DaemonCore default_nav(config, default_client);
+  assert(default_nav.Handle(arm, now).code == ok);
+  assert(default_nav.Handle(zero_crossing, now + 1U).code == ok);
+  assert(default_nav.Handle(hold, now + 2U).code ==
+         static_cast<std::int32_t>(ReplyCode::kMotionDisabled));
+  assert(default_client.stop_calls == 1 && default_client.move_calls == 0);
+  // Commissioning's original zero-as-stop behavior remains unchanged.
+  config.repeatable_arm = false;
+  FakeSportClient legacy_client;
+  go2_chassis::DaemonCore legacy(config, legacy_client);
+  assert(legacy.Handle(arm, now).code == ok);
+  assert(legacy.Handle(zero_crossing, now + 1U).code == ok);
+  assert(legacy_client.move_calls == 0 && legacy_client.stop_calls == 1);
+}
+
 void TestClassicWalkPreservationUsesASeparateCleanPhase() {
   constexpr std::uint64_t now = 8'000'000'000ULL;
   go2_chassis::DaemonConfig config;
@@ -1200,6 +1319,7 @@ int main() {
   TestRpcAcknowledgementMustMatchFullIdentityLeaseAndStatus();
   TestDaemonCannotArmWithoutClientPreflight();
   TestDaemonDefenseInDepthAndWatchdog();
+  TestNavigationZeroHoldPreservesEmergencyStops();
   TestClassicWalkPreservationUsesASeparateCleanPhase();
   TestStagedNav2DaemonEnvelopeStopsAndDisarms();
   std::cout << "protocol_guard_test: PASS\n";

@@ -23,6 +23,7 @@ enum class CommandOp : std::uint8_t {
   kPing = 5,
   kRestoreClassicWalk = 6,
   kSportAction = 7,
+  kHoldZero = 8,
 };
 
 // Named high-level Go2 SportClient calls.  Existing packet fields and the
@@ -133,6 +134,7 @@ inline bool IsKnownOperation(std::uint8_t value) {
     case CommandOp::kStop:
     case CommandOp::kPing:
     case CommandOp::kRestoreClassicWalk:
+    case CommandOp::kHoldZero:
     case CommandOp::kSportAction:
       return true;
   }
