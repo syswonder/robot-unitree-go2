@@ -64,6 +64,9 @@ if [[ -f "$indoor/ready" ]]; then
     [[ -r "$root/rbnx-build/unitree_ros2/install/setup.bash" ]] || missing_item 'Unitree messages'
     [[ -x "$root/packages/go2_motion_state_relay/.build/ros/install/go2_motion_state_relay/lib/go2_motion_state_relay/workstation_motion_state_relay" ]] || missing_item 'motion state relay'
     if (( client )); then
+        if [[ ! -x "$indoor/bin/robonix-vitals" ]]; then
+            echo '  Client health streams unavailable · run ./go2 setup --client to add them'
+        fi
         for file in bin/robonix-liaison client/bin/python \
             services/robonix-client/src/robonix_client/static/index.html \
             services/primitive-audio-client-bridge-rbnx/rbnx-build/venv/bin/python \

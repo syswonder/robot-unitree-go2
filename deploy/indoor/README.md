@@ -69,6 +69,8 @@ sudo apt install git build-essential cmake pkg-config libssl-dev protobuf-compil
 ./go2 demo --interactive
 ```
 
+从仅命令行的旧部署升级时，首次检查可能提示缺少 Client 组件。补齐主机依赖后执行 `./go2 setup --client`，再用 `./go2 doctor --client` 复查。此配置同时在本机启动 Vitals，向 Client 提供设备和模块状态。界面可见的内容取决于本体实际发布的数据。旧版已编译的 Client 不带 Vitals 时也能继续导航。
+
 等终端打印 `SIM · CLIENT` 和 `SIM · MAP`，分别打开这两个本机地址。端口每次自动选择。在 **Client → 新对话** 输入「有哪些地点」，或点 **开始录音** 说话，F2 也可开始或结束录音。地图页显示仿真位姿和实时激光。按 Ctrl+C 结束示例。两个端口只服务本次仿真，示例不会读取现场地图或连接实机。录音使用运行 Client 的电脑的麦克风，桌面须有可用的默认输入设备。隔离环境下建议使用桌面 PulseAudio 或 PipeWire 音频服务。
 
 | 想做什么 | 直接输入或说 | 如何判断 |
