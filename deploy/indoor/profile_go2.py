@@ -183,6 +183,14 @@ def render(folder, kind, interface, mid="", supervised=False, client=False):
         if kind not in ("prebuild", "navigation"):
             raise ValueError("--client is for indoor navigation")
         manifest["system"]["liaison"] = dict(listen="127.0.0.1:50081")
+        # Client consumes Soma health and the module stream. The indoor Pilot
+        # provides navigation, not the generic Pilot/Executor health contracts.
+        # Previously built Client deployments can still run without Vitals.
+        if os.access(home() / "bin/robonix-vitals", os.X_OK):
+            manifest["system"]["vitals"] = dict(
+                listen="127.0.0.1:50093",
+                expected_modules=[dict(module_id="vitals", policy="required", ttl_ms=0)],
+            )
         # Client owns the workstation microphone. The ROS deployment only
         # sees the reverse audio bridge on the loopback interface.
         manifest["primitive"].append(

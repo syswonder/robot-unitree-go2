@@ -35,8 +35,8 @@ echo '[2/5] Building Robonix CLI, code generator, Atlas and Soma'
     bins=(rbnx robonix-codegen robonix-atlas robonix-soma)
     packages=(-p robonix-cli -p robonix-codegen -p robonix-atlas -p robonix-soma)
     if (( ${#client[@]} )); then
-        bins+=(robonix-liaison)
-        packages+=(-p robonix-liaison)
+        bins+=(robonix-liaison robonix-vitals)
+        packages+=(-p robonix-liaison -p robonix-vitals)
     fi
     cargo build --release --locked "${packages[@]}"
     for binary in "${bins[@]}"; do

@@ -31,7 +31,7 @@ does not bundle compiled upstream services or SLAM libraries.
 
 | Source | Local change | Upstream notice |
 |---|---|---|
-| syswonder/robonix | CLI, Atlas, Soma, Liaison and IDL tools. Private through-poses contract and local voice profile | MulanPSL-2.0, upstream LICENSE |
+| syswonder/robonix | CLI, Atlas, Soma, Liaison, Vitals and IDL tools. Private through-poses contract and local voice profile | MulanPSL-2.0, upstream LICENSE |
 | syswonder/robonix-client | Optional unmodified desktop UI downloaded at setup | Upstream source tree and contribution guidelines. No Client code or assets bundled here |
 | syswonder/primitive-audio-client-bridge-rbnx | Optional unmodified audio provider | MulanPSL-2.0, package manifest |
 | syswonder/service-map-rbnx | Host lifecycle, localization, web view and scan input | MulanPSL-2.0, package manifest and file headers |

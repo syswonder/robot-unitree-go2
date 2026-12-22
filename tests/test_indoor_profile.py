@@ -135,6 +135,28 @@ class Deployment(unittest.TestCase):
             self.assertEqual(Path(config.pop("trajectory_log_dir")).name, "nav-traces")
         self.assertEqual(before, after)
 
+    def test_client_health_is_optional_and_reports_only_deployed_contracts(self):
+        old = self.folder / "previous"
+        old.mkdir()
+        before = indoor.render(old, "navigation", "lo", "floor1", client=True)
+        self.assertNotIn("vitals", before["system"])
+        binary = self.folder / "bin/robonix-vitals"
+        binary.parent.mkdir()
+        binary.touch(mode=0o700)
+        self.assertNotIn("vitals", self.render("navigation", "floor1")["system"])
+        folder = self.folder / "upgraded"
+        folder.mkdir()
+        cfg = indoor.render(folder, "navigation", "lo", "floor1", client=True)
+        self.assertEqual(
+            cfg["system"]["vitals"],
+            dict(
+                listen="127.0.0.1:50093",
+                expected_modules=[dict(module_id="vitals", policy="required", ttl_ms=0)],
+            ),
+        )
+        self.assertFalse(self.config(cfg, "go2_chassis")["allow_motion"])
+        self.assertEqual(self.config(cfg, "indoor_pilot"), self.config(before, "indoor_pilot"))
+
     def test_client_supervision_uses_existing_checks(self):
         with self.assertRaises(ValueError):
             indoor.render(self.folder, "navigation", "lo", "floor1", True, True)
