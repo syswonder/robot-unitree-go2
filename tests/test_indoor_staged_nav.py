@@ -54,6 +54,64 @@ class Stages(unittest.TestCase):
             op.future.side_effect = lambda *a, _op=op, **kw: reply(_op, *a, **kw)
         return t
 
+    def test_budget_tracks_length_speed_and_number_of_intermediate_goals(self):
+        self.assertEqual(stage.timeout_seconds(1.0, 0.15), 90)
+        self.assertEqual(stage.timeout_seconds(96.0, 0.15, 2), 1094)
+        self.assertGreater(stage.timeout_seconds(96.0, 0.1), stage.timeout_seconds(96.0, 0.15))
+        self.assertGreater(stage.timeout_seconds(1000.0, 0.15), 3600)
+        for distance, speed in ((-1, 0.1), (0.2, 0), (float("inf"), 0.2), (5, float("nan"))):
+            with self.assertRaises(ValueError):
+                stage.timeout_seconds(distance, speed)
+
+    def test_timeout_override_does_not_need_speed_rpc(self):
+        t = self.trial()
+        self.assertEqual(t.budget(3), 10)
+        t.rpc.speed.future.assert_not_called()
+
+    def test_live_speed_limit_and_transient_unavailability(self):
+        t = self.trial()
+        t.args.leg_timeout = None
+        t.distance_m = 50
+        t.rpc.transport_error = ConnectionError
+        t.checked_rpc = Mock(side_effect=[
+            NS(available=True, effective_linear_speed_mps=0.08),
+            NS(available=False),
+            NS(available=True, effective_linear_speed_mps=float("nan")),
+            ConnectionError("offline"),
+            stage.EndSession("operator"),
+        ])
+        self.assertEqual(t.budget(1), stage.timeout_seconds(50, 0.08, 1))
+        for _ in range(3):
+            self.assertEqual(t.budget(0), stage.timeout_seconds(50, 0.15))
+        with self.assertRaises(stage.EndSession):
+            t.budget(0)
+
+    def test_through_one_request_includes_both_vias_and_end_in_map_frame(self):
+        t = self.trial()
+        t.via = [(0.1, 0.3, 1.5), (0.6, 0.8, 0.0)]
+        request = t.rpc.pb.NavigateThroughPoses_Request.return_value
+        poses = [Mock(), Mock(), Mock()]
+        request.poses.add.side_effect = poses
+        through = t.rpc.through.return_value
+        through.future.return_value.result.return_value = NS(accepted=True, run_id="owned")
+        t.go(1, ExitStack())
+        t.rpc.start.future.assert_not_called()
+        through.future.assert_called_once_with(request, timeout=3)
+        self.assertEqual([p.header.frame_id for p in poses], ["map"] * 3)
+        self.assertEqual([p.pose.position.x for p in poses], [0.1, 0.6, 1.0])
+        self.assertEqual([p.pose.position.y for p in poses], [0.3, 0.8, 2.0])
+        self.assertEqual(t.cleanup(), [])
+        t.rpc.cancel.assert_not_called()
+
+    def test_through_never_falls_back_to_skipping_a_via(self):
+        t = self.trial()
+        t.via = [(0.5, 0.4, 1.0)]
+        t.rpc.through.side_effect = RuntimeError("missing through capability")
+        with self.assertRaisesRegex(RuntimeError, "missing through"):
+            t.go(1, ExitStack())
+        t.rpc.start.future.assert_not_called()
+        t.chassis.set_arm.assert_not_called()
+
     def test_success_holds_same_arm_for_next_stage(self):
         t = self.trial()
         t.go(1, ExitStack())

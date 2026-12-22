@@ -46,6 +46,60 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.t.go.call_count, 3)
         self.assertTrue(all(x.kwargs["start"] is None for x in self.t.plan.call_args_list))
 
+    def test_through_plans_all_legs_then_launches_one_route(self):
+        self.t.distance_m = 2.0
+        route.route(
+            self.t, ExitStack(), "hall", self.points, True, lambda: self.status, through=True
+        )
+        starts = [c.kwargs["start"] for c in self.t.plan.call_args_list]
+        self.assertEqual(starts, [None, self.points[0][1], self.points[1][1]])
+        self.assertEqual(self.t.via, [pose for _, pose in self.points[:-1]])
+        self.assertEqual(self.t.distance_m, 6)
+        self.t.go.assert_called_once()
+        self.assertEqual(self.t.go.call_args.args[0], 3)
+        self.assertEqual(
+            [c.kwargs["name"] for c in self.t.log.call_args_list if c.args[0] == "arrived"],
+            ["C"],
+        )
+
+    def test_through_missing_last_plan_sends_nothing(self):
+        self.t.distance_m = 1.0
+
+        def plan(goal, start=None):
+            self.t.planned = goal if goal != self.points[-1][1] else None
+
+        self.t.plan.side_effect = plan
+        with self.assertRaisesRegex(RuntimeError, "No path to C"):
+            route.route(
+                self.t, ExitStack(), "hall", self.points, True, lambda: self.status, through=True
+            )
+        self.t.go.assert_not_called()
+
+    def test_through_preview_never_arms(self):
+        self.t.distance_m = 1.0
+        route.route(
+            self.t, ExitStack(), "hall", self.points, False, lambda: self.status, through=True
+        )
+        self.t.go.assert_not_called()
+        self.assertEqual(
+            [c.kwargs["via"] for c in self.t.log.call_args_list if c.args[0] == "waypoint"],
+            [True, True, False],
+        )
+
+    def test_cli_automatic_timeout_and_explicit_overrides(self):
+        with (
+            patch.object(route, "targets_for", return_value=self.points),
+            patch.object(route, "run") as invoke,
+        ):
+            route.main(["plan", "hall", "C"])
+            self.assertIsNone(invoke.call_args.args[0].leg_timeout)
+            self.assertFalse(invoke.call_args.args[0].through)
+            route.main(["plan", "hall", "A", "B", "C", "--through", "--leg-timeout", "900"])
+            args = invoke.call_args.args[0]
+            self.assertTrue(args.through)
+            self.assertFalse(args.execute)
+            self.assertEqual(args.leg_timeout, 900)
+
     def test_stop_on_cancel(self):
         self.t.go.side_effect = RuntimeError("CANCELED")
         with self.assertRaisesRegex(RuntimeError, "CANCELED"):

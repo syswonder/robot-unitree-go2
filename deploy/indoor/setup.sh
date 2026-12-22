@@ -22,14 +22,24 @@ for module in third_party/unitree_sdk2 third_party/unitree_ros2; do
         echo "Using existing $module at $(git -C "$module" rev-parse --short HEAD), different from the Go2 pin." >&2
     fi
 done
+client=()
+for opt in "$@"; do
+    if [[ "$opt" == --client ]]; then client=(--client); fi
+done
 echo '[1/5] Preparing isolated source trees'
 /usr/bin/python3 "$indoor_dir/stage_sources.py" "$@"
 echo '[2/5] Building Robonix CLI, code generator, Atlas and Soma'
 (
     cd "$ROBONIX_SOURCE_PATH"
     export CARGO_TARGET_DIR="$indoor/cargo-target" CARGO_INCREMENTAL=0
-    cargo build --release --locked -p robonix-cli -p robonix-codegen -p robonix-atlas -p robonix-soma
-    for binary in rbnx robonix-codegen robonix-atlas robonix-soma; do
+    bins=(rbnx robonix-codegen robonix-atlas robonix-soma)
+    packages=(-p robonix-cli -p robonix-codegen -p robonix-atlas -p robonix-soma)
+    if (( ${#client[@]} )); then
+        bins+=(robonix-liaison)
+        packages+=(-p robonix-liaison)
+    fi
+    cargo build --release --locked "${packages[@]}"
+    for binary in "${bins[@]}"; do
         ln -sfn "$CARGO_TARGET_DIR/release/$binary" "$indoor/bin/$binary"
     done
     uv venv --python /usr/bin/python3 --system-site-packages --allow-existing "$indoor/python"
@@ -46,7 +56,21 @@ bash packages/go2_motion_state_relay/scripts/build_ros.sh
 echo '[4/5] Building private mapping overlay'
 bash "$indoor_dir/build_slam.sh" "$indoor/services"
 echo '[5/5] Building the passive Robonix deployment'
-profile="$(python3 "$indoor_dir/profile_go2.py" prebuild)"
+if (( ${#client[@]} )); then
+    # The desktop UI needs Python >=3.11. Do not load ROS's Python 3.10
+    # paths there or install the attention/Whisper stack for streaming ASR.
+    (
+        cd "$indoor/services/robonix-client"
+        unset PYTHONPATH PYTHONHOME
+        UV_PROJECT_ENVIRONMENT="$indoor/client" uv sync --frozen --extra audio \
+            --python "${GO2_CLIENT_PYTHON:->=3.11}" --no-install-project
+        PYTHONPATH="$PWD/src" "$indoor/client/bin/python" -c 'import robonix_client, sounddevice'
+    )
+    export SPEECH_BACKEND=custom
+    speech="$ROBONIX_SOURCE_PATH/services/speech"
+    /usr/bin/python3 "$speech/scripts/download_models.py" "$speech/rbnx-build/models" asr
+fi
+profile="$(python3 "$indoor_dir/profile_go2.py" prebuild "${client[@]}")"
 cd "$profile"
 rbnx update -y
 rbnx build |& tee build.log

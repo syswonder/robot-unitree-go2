@@ -91,8 +91,9 @@ def render(grid, image, stops):
         points = " ".join("%.2f,%.2f" % screen(xy) for xy in plan["path_xy"])
         segments.append(f'<polyline points="{points}" stroke-width="{size * 0.006}"/>')
         dots.append(dot(stop["goal"], index, "#2444ae"))
+        prefix = "途经 · " if stop.get("via") else ""
         rows.append(
-            f'<li><button type="button"><b>{index}</b><span>{escape(stop["name"])}</span><small>{plan["length_m"]:.2f} m</small></button></li>'
+            f'<li><button type="button"><b>{index}</b><span>{prefix}{escape(stop["name"])}</span><small>{plan["length_m"]:.2f} m</small></button></li>'
         )
     margin = radius * 1.6
     data = base64.b64encode(image).decode("ascii")

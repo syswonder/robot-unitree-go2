@@ -109,6 +109,38 @@ class Deployment(unittest.TestCase):
             ).is_file()
         )
 
+    def test_client_is_opt_in_and_passive_until_supervised(self):
+        normal = self.render("navigation", "floor1")
+        self.assertNotIn("liaison", normal["system"])
+        self.assertNotIn("indoor_pilot", [s["name"] for s in normal["service"]])
+        folder = self.folder / "with-client"
+        folder.mkdir()
+        cfg = indoor.render(folder, "navigation", "lo", "floor1", client=True)
+        self.assertEqual(cfg["system"]["liaison"]["listen"], "127.0.0.1:50081")
+        self.assertFalse(self.config(cfg, "go2_chassis")["allow_motion"])
+        self.assertEqual(self.config(cfg, "indoor_pilot"), dict(map_id="floor1", execute=False))
+        self.assertEqual(cfg["env"]["GO2_INDOOR_LOCAL_ASR"], "1")
+        self.assertEqual(self.config(cfg, "speech")["speech_backend"], "custom")
+        self.assertEqual(self.config(cfg, "audio_client_bridge")["listen_host"], "127.0.0.1")
+        self.assertNotIn("controllers", self.config(cfg, "client_gateway"))
+        manifest = yaml.safe_load((folder / "indoor_pilot/package_manifest.yaml").read_text())
+        self.assertIn("robonix/system/pilot", [c["name"] for c in manifest["capabilities"]])
+        before = dict(self.config(normal, "nav2"))
+        after = dict(self.config(cfg, "nav2"))
+        self.assertEqual(
+            Path(before.pop("params_file")).read_text(),
+            Path(after.pop("params_file")).read_text(),
+        )
+        for config in (before, after):
+            self.assertEqual(Path(config.pop("trajectory_log_dir")).name, "nav-traces")
+        self.assertEqual(before, after)
+
+    def test_client_supervision_uses_existing_checks(self):
+        with self.assertRaises(ValueError):
+            indoor.render(self.folder, "navigation", "lo", "floor1", True, True)
+        with self.assertRaises(ValueError):
+            indoor.render(self.folder, "mapping", "lo", client=True)
+
     def test_supervised_must_pass_existing_runtime_checks(self):
         with self.assertRaises(ValueError):
             self.render("navigation", "floor1", True)
@@ -130,6 +162,11 @@ class Deployment(unittest.TestCase):
             self.assertTrue(self.config(data, "go2_chassis")["allow_motion"])
             self.assertEqual(data["env"]["GO2_INDOOR_HOLD_ZERO"], "1")
             self.assertNotIn("controllers", self.config(data, "client_gateway"))
+            folder = self.folder / "with-client"
+            folder.mkdir()
+            client = indoor.render(folder, "navigation", "lo", "floor1", True, True)
+            self.assertTrue(self.config(client, "indoor_pilot")["execute"])
+            self.assertEqual(self.config(client, "go2_chassis"), self.config(data, "go2_chassis"))
 
     def test_commit_pins_and_private_descriptors(self):
         for key, value in SOURCES.items():

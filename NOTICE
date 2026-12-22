@@ -26,7 +26,7 @@ BSD-3-Clause license, included verbatim as vendor/LICENSE in the generated
 bundle. Generated assets are not committed to this repository.
 
 The optional indoor workflow includes source diffs under deploy/indoor/patches
-for the upstream mapping, navigation, scan conversion and SLAM sources
+for the upstream Robonix core, mapping, navigation, scan conversion and SLAM sources
 identified in deploy/indoor/sources.json. Go2-specific changes dated
 2026-12-22 are described in THIRD_PARTY.md. Upstream notices and individual
 file headers remain in the separately fetched trees.

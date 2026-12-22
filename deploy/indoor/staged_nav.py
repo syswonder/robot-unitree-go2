@@ -11,6 +11,15 @@ from time import monotonic, time
 from paths import home
 
 
+def timeout_seconds(distance_m, speed_mps, via_count=0):
+    """A finite per-run budget with room for turns, approaches and replanning."""
+    if not math.isfinite(distance_m) or distance_m < 0:
+        raise ValueError("Invalid planned distance")
+    if not math.isfinite(speed_mps) or speed_mps <= 0:
+        raise ValueError("Expected a positive finite speed")
+    return max(90, math.ceil(45 + 12 * via_count + 1.6 * distance_m / speed_mps))
+
+
 class EndSession(Exception):
     pass
 
@@ -31,6 +40,9 @@ class Chassis:
 
     def status_cb(self, msg):
         self.status, self.seen = msg.data, monotonic()
+
+    def ready(self):
+        return bool(self.status) and self.arm_client.service_is_ready()
 
     def set_arm(self, enabled, tick):
         if not self.arm_client.service_is_ready():
@@ -64,7 +76,9 @@ class RPC:
         from robonix_api import ATLAS, Transport
 
         root = home() / "services"
-        sys.path.insert(0, str(root / "service-navigation-rbnx/rbnx-build/codegen/proto_gen"))
+        bindings = str(root / "service-navigation-rbnx/rbnx-build/codegen/proto_gen")
+        if bindings not in sys.path:
+            sys.path.insert(0, bindings)
         import navigation_pb2 as pb
         import robonix_contracts_pb2_grpc as rpc
 
@@ -75,19 +89,35 @@ class RPC:
                 ATLAS.connect_capability(
                     consumer_id="indoor-supervised-navigation",
                     provider_id="nav2",
-                    contract_id="robonix/service/navigation/navigate" + suffix,
+                    contract_id="robonix/service/navigation/" + suffix,
                     transport=Transport.GRPC,
                 )
             )
             return cls(stack.enter_context(grpc.insecure_channel(ch.endpoint)))
 
-        self.start = stub("", rpc.RobonixServiceNavigationNavigateStub).Navigate
+        self.start = stub("navigate", rpc.RobonixServiceNavigationNavigateStub).Navigate
         self.read = stub(
-            "/status", rpc.RobonixServiceNavigationNavigateStatusStub
+            "navigate/status", rpc.RobonixServiceNavigationNavigateStatusStub
         ).GetNavigationStatus
         self.cancel = stub(
-            "/cancel", rpc.RobonixServiceNavigationNavigateCancelStub
+            "navigate/cancel", rpc.RobonixServiceNavigationNavigateCancelStub
         ).CancelNavigation
+        self._speed = None
+        self._speed_stub = lambda: stub(
+            "get_speed_limit", rpc.RobonixServiceNavigationGetSpeedLimitStub
+        ).GetNavigationSpeedLimit
+        self.transport_error = grpc.RpcError
+        # Resolve the extension only when needed. Older deployments still
+        # support regular goals and cannot silently skip a requested via.
+        self.through = lambda: stub(
+            "navigate/through", rpc.RobonixServiceNavigationNavigateThroughStub
+        ).NavigateThroughPoses
+
+    @property
+    def speed(self):
+        if self._speed is None:
+            self._speed = self._speed_stub()
+        return self._speed
 
 
 class Trial:
@@ -111,11 +141,16 @@ class Trial:
         self.route_health = None
         self.pending_start = None
         self.number, self.planned = 0, None
+        self.distance_m = 0.0
+        self.via = []
+        self.observe = None
 
     def log(self, event, **data):
         line = json.dumps(dict(time_unix_s=time(), event=event, **data), ensure_ascii=False)
         self.stream.write(line + "\n")
         self.stream.flush()
+        if self.observe:
+            self.observe(event, data)
         if event != "goal_status" or data.get("state") != "RUNNING":
             summary = {
                 key: value for key, value in data.items() if key not in ("path_xy", "chassis")
@@ -213,13 +248,39 @@ class Trial:
             return
         self.number += 1
         self.planned = target
+        self.distance_m = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
         self.log(
             "plan",
             number=self.number,
             goal=target,
-            length_m=sum(math.dist(a, b) for a, b in zip(path, path[1:])),
+            length_m=self.distance_m,
             path_xy=path,
         )
+
+    def budget(self, via_count):
+        if self.args.leg_timeout is not None:
+            return self.args.leg_timeout
+        speed = 0.15  # Indoor profile's configured default if no live reading is available.
+        try:
+            result = self.checked_rpc(
+                self.rpc.speed, self.rpc.pb.GetNavigationSpeedLimit_Request(), timeout=2
+            )
+        except self.rpc.transport_error as exc:
+            self.log("speed_unavailable", reason=str(exc))
+        else:
+            if result.available and 0 < result.effective_linear_speed_mps < math.inf:
+                speed = min(speed, result.effective_linear_speed_mps)
+        seconds = timeout_seconds(self.distance_m, speed, via_count)
+        self.log("budget", seconds=seconds, length_m=self.distance_m, speed_mps=speed)
+        return seconds
+
+    def fill_pose(self, goal, target):
+        goal.header.frame_id = "map"
+        now = self.node.get_clock().now().to_msg()
+        goal.header.stamp.sec, goal.header.stamp.nanosec = now.sec, now.nanosec
+        x, y, yaw = target
+        goal.pose.position.x, goal.pose.position.y = x, y
+        goal.pose.orientation.z, goal.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
 
     def go(self, number, stack):
         if self.chassis is None or self.planned is None or number != self.number:
@@ -233,6 +294,9 @@ class Trial:
         )
         if state.known and state.state not in ("SUCCEEDED", "FAILED", "CANCELED"):
             raise RuntimeError("Another navigation run is active: " + state.detail)
+        via = getattr(self, "via", [])
+        operation = self.rpc.through() if via else self.rpc.start
+        seconds = self.budget(len(via))
         self.tick()
         if not self.armed:
             self.chassis.check("DISARMED")
@@ -246,23 +310,20 @@ class Trial:
             self.chassis.check("ARMED")
             self.armed = True
         self.tick()
-        request = self.rpc.pb.Navigate_Request()
-        request.goal.header.frame_id = "map"
-        now = self.node.get_clock().now().to_msg()
-        request.goal.header.stamp.sec, request.goal.header.stamp.nanosec = now.sec, now.nanosec
-        x, y, yaw = target
-        request.goal.pose.position.x, request.goal.pose.position.y = x, y
-        request.goal.pose.orientation.z, request.goal.pose.orientation.w = (
-            math.sin(yaw / 2),
-            math.cos(yaw / 2),
-        )
-        self.log("goal_request", number=number, goal=target)
-        reply = self.checked_rpc(self.rpc.start, request, timeout=3, start=True)
+        if via:
+            request = self.rpc.pb.NavigateThroughPoses_Request()
+            for pose in [*via, target]:
+                self.fill_pose(request.poses.add(), pose)
+        else:
+            request = self.rpc.pb.Navigate_Request()
+            self.fill_pose(request.goal, target)
+        self.log("goal_request", number=number, goal=target, via=via, timeout_s=seconds)
+        reply = self.checked_rpc(operation, request, timeout=3, start=True)
         if not reply.accepted or not reply.run_id:
             raise RuntimeError("Nav2 did not accept the goal: " + reply.detail)
         self.run_id = reply.run_id
         self.log("goal_accepted", number=number, run_id=self.run_id)
-        end = monotonic() + self.args.leg_timeout
+        end = monotonic() + seconds
         next_poll = 0.0
         while monotonic() < end:
             self.tick()

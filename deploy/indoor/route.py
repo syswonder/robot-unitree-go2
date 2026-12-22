@@ -11,6 +11,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from queue import SimpleQueue
 from threading import Event, Thread
 from urllib.request import ProxyHandler, build_opener
 
@@ -113,20 +114,32 @@ def route_lock():
         yield
 
 
-def checked_leg(t, stack, validate):
+def checked_leg(t, stack, validate, passing=()):
     """Check localization throughout the active leg without blocking stop or ROS callbacks."""
     done = Event()
     faults = []
+    sightings = SimpleQueue()
 
     def follow():
+        index = 0
         while not done.wait(0.45):
             try:
-                validate()
+                pose = validate().get("pose") or {}
+                if index < len(passing) and pose.get("x") is not None and pose.get("y") is not None:
+                    name, goal = passing[index]
+                    metres = math.dist(goal[:2], (pose["x"], pose["y"]))
+                    # Report observed proximity only. Nav2's RemovePassedGoals
+                    # decides when to advance and never waits for this observer.
+                    if metres <= 0.7:
+                        sightings.put(dict(name=name, distance_m=metres, pose=pose))
+                        index += 1
             except Exception as exc:
                 faults.append(exc)
                 return
 
     def check():
+        while not sightings.empty():
+            t.log("near", **sightings.get_nowait())
         if faults:
             raise RuntimeError("Navigation map unavailable: " + str(faults[0])) from faults[0]
 
@@ -144,7 +157,7 @@ def checked_leg(t, stack, validate):
         t.route_health = None
 
 
-def route(t, stack, mid, targets, execute, fetch=state):
+def route(t, stack, mid, targets, execute, fetch=state, *, through=False):
     targets = [(label, checked(pose)) for label, pose in targets]
     if not targets:
         raise ValueError("Select waypoints first")
@@ -173,8 +186,10 @@ def route(t, stack, mid, targets, execute, fetch=state):
         return result.result()
 
     previous = None
+    total = 0.0
+    via = [pose for _, pose in targets[:-1]] if through else []
     try:
-        for label, goal in targets:
+        for index, (label, goal) in enumerate(targets):
             current()
             t.log(
                 "waypoint",
@@ -183,24 +198,35 @@ def route(t, stack, mid, targets, execute, fetch=state):
                 generation=generation,
                 revision=revision,
                 goal=goal,
+                via=through and index < len(via),
             )
-            t.plan(goal, start=None if execute else previous)
+            # Through-routes must have a plan to every required point before
+            # the single action starts. Station routes replan at each arrival.
+            t.plan(goal, start=None if execute and not through else previous)
             current()
             if t.planned is None:
                 raise RuntimeError("No path to " + label)
-            if execute:
-                checked_leg(t, stack, validate)
+            if through:
+                total += t.distance_m
+            if execute and (not through or index == len(via)):
+                t.via = via
+                if through:
+                    t.distance_m = total
+                checked_leg(t, stack, validate, targets[:-1] if through else ())
                 observed = current()
                 t.log("arrived", name=label, pose=observed.get("pose"))
             previous = goal
         t.log(
-            "route_complete" if execute else "preview_complete", waypoints=[x[0] for x in targets]
+            "route_complete" if execute else "preview_complete",
+            waypoints=[x[0] for x in targets],
+            through=through,
         )
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def run(args, targets):
+def run(args, targets, *, cancel=None, observe=None, trial_type=Trial):
+    """Shared by the terminal and Client. Only terminal runs own signals and stdin."""
     import rclpy
     from rclpy.signals import SignalHandlerOptions
 
@@ -219,23 +245,28 @@ def run(args, targets):
         stack.callback(rclpy.try_shutdown)
         node = rclpy.create_node("go2_station_route")
         stack.callback(node.destroy_node)
-        t = Trial(node, args, stream)
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            prev = signal.signal(sig, lambda n, _: t.interrupt("signal " + str(n)))
-            stack.callback(signal.signal, sig, prev)
-        if args.execute:
+        t = trial_type(node, args, stream)
+        t.observe = observe
+        if cancel is not None:
+            t.stop = cancel
+            t.reason = "Client stop or disconnect"
+        else:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                prev = signal.signal(sig, lambda n, _: t.interrupt("signal " + str(n)))
+                stack.callback(signal.signal, sig, prev)
+        if args.execute and cancel is None:
             t.stdin_fd = sys.stdin.fileno()
             print("Supervised route. Type stop + Enter or press Ctrl+C to stop.", flush=True)
         try:
             end = time.monotonic() + 12
             while not t.planner.server_is_ready() or (
                 args.execute
-                and (not t.chassis.status or not t.chassis.arm_client.service_is_ready())
+                and not t.chassis.ready()
             ):
                 if time.monotonic() >= end:
                     raise TimeoutError("Waiting for Nav2 or the supervised chassis")
                 t.tick()
-            route(t, stack, args.map, targets, args.execute)
+            route(t, stack, args.map, targets, args.execute, through=args.through)
             if not args.execute:
                 try:
                     write_preview(stream.name, state)
@@ -275,7 +306,12 @@ def main(argv=None):
         action="store_true",
         help="Request motion on the attended, supervised deployment",
     )
-    plan.add_argument("--leg-timeout", type=float, default=360, help="Timeout per goal in seconds")
+    plan.add_argument(
+        "--through", action="store_true", help="Pass the intermediate goals without station stops"
+    )
+    plan.add_argument(
+        "--leg-timeout", type=float, help="Override automatic length/speed timeout in seconds"
+    )
     args = parser.parse_args(argv)
     try:
         if args.cmd == "status":
@@ -292,7 +328,7 @@ def main(argv=None):
         if args.cmd == "list":
             print(json.dumps(waypoints(args.map), ensure_ascii=False, indent=2))
             return 0
-        if not 0 < args.leg_timeout < math.inf:
+        if args.leg_timeout is not None and not 0 < args.leg_timeout < math.inf:
             parser.error("Use a positive finite leg timeout")
         return run(args, targets_for(args.map, args.names))
     except Exception as exc:

@@ -30,6 +30,9 @@ class SimulatedActuator:
 
     status = "DISARMED: simulation"
 
+    def ready(self):
+        return True
+
     def set_arm(self, enabled, tick):
         self.status = ("ARMED" if enabled else "DISARMED") + ": simulation"
         return "simulation only"
@@ -39,9 +42,19 @@ class SimulatedActuator:
             raise RuntimeError(self.status)
 
 
+class SimulatedTrial(Trial):
+    def __init__(self, node, args, stream):
+        require_isolation()
+        super().__init__(node, SimpleNamespace(plan_only=True, leg_timeout=None), stream)
+        if args.execute:
+            self.chassis = SimulatedActuator()
+
+
 def wait_for(function, processes, timeout=100):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
+        if (home() / "close-interactive").exists():
+            raise SystemExit(0)
         for p in processes:
             if p.poll() is not None:
                 raise RuntimeError(f"{p.args} exited. See {Path.cwd()}")
@@ -78,13 +91,21 @@ def stop(child):
 
 
 @contextmanager
-def stack_for(kind, mid="", session=None):
+def stack_for(kind, mid="", session=None, *, client=False):
     folder = home() / (session or kind)
     folder.mkdir(mode=0o700)
     os.chdir(folder)
     if mid == "demo_updated":
         Path("cabinet").touch()
-    cfg = render(folder, kind, "lo", mid)
+    cfg = render(folder, kind, "lo", mid, client=client)
+    if client:
+        # The test service is compiled from the same Pilot code but uses
+        # only the in-memory actuator. No simulated arm service on the ROS graph.
+        path = folder / "indoor_pilot/package_manifest.yaml"
+        spec = yaml.safe_load(path.read_text())
+        spec["start"] = 'exec "$RBNX_RUNTIME_PYTHON" "$ROBONIX_DEPLOY_DIR/deploy/indoor/demo.py" --serve'
+        path.write_text(yaml.safe_dump(spec, sort_keys=False))
+        next(p for p in cfg["service"] if p["name"] == "indoor_pilot")["config"]["execute"] = True
     cfg["primitive"] = [p for p in cfg["primitive"] if p["name"] != "go2_sensors"]
     if any(p.get("config", {}).get("allow_motion") for p in cfg["primitive"]):
         raise RuntimeError("Simulation requires a passive deployment")
@@ -118,10 +139,7 @@ def stack_for(kind, mid="", session=None):
                     )
 
 
-def navigate(children, mid):
-    import rclpy
-    from rclpy.signals import SignalHandlerOptions
-
+def prepare_route(children, mid):
     def localized():
         live = state()
         return live if (live.get("localization") or {}).get("phase") == "ready" else None
@@ -130,7 +148,59 @@ def navigate(children, mid):
     same_map(live, mid)
     for name, goal in STOPS.items():
         mark(mid, name, goal)
-    targets = targets_for(mid, list(STOPS))
+    return targets_for(mid, list(STOPS))
+
+
+def client_check(children, mid, *, interactive=False):
+    prepare_route(children, mid)
+    mark(mid, "大厅", (2.3, 0.0, 0.0))
+    mark(mid, "电梯", STOPS["转角"])
+    mark(mid, "起点", (0.0, 0.0, math.pi))
+    mark(mid, "目标点一", STOPS["入口"])
+    print("3/4 · Launch isolated Robonix Client")
+    folder = Path(__file__).resolve().parent
+    with open("client.log", "w") as log:
+        # Client writes audio logs and Vitals under HOME. Isolate both from
+        # the desktop profile, which is read-only inside the simulation.
+        client_home = home() / "state/client"
+        client_home.mkdir(parents=True, exist_ok=True)
+        ui = subprocess.Popen(
+            ["bash", str(folder / "client.sh")],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=dict(os.environ, HOME=str(client_home), XDG_DATA_HOME=str(client_home / "data")),
+        )
+        try:
+            def web_ready():
+                with build_opener(ProxyHandler({})).open(
+                    "http://127.0.0.1:7860/api/defaults", timeout=2
+                ) as response:
+                    return response.status == 200
+
+            wait_for(web_ready, [*children, ui])
+            driver = [str(home() / "client/bin/python"), str(folder / "client_demo.py")]
+            print("4/4 · Client" + (" interactive" if interactive else " task checks"))
+            subprocess.run(
+                driver + (["--ready"] if interactive else []),
+                env={k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")},
+                check=True,
+                timeout=480,
+            )
+            if interactive:
+                import asyncio
+                import demo_web
+
+                asyncio.run(demo_web.serve([*children, ui]))
+        finally:
+            stop(ui)
+
+
+def navigate(children, mid):
+    import rclpy
+    from rclpy.signals import SignalHandlerOptions
+
+    targets = prepare_route(children, mid)
     with ExitStack() as stack:
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
         stack.callback(rclpy.try_shutdown)
@@ -230,7 +300,15 @@ def main():
     require_isolation()
     parser = argparse.ArgumentParser()
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--client", action="store_true")
+    parser.add_argument("--interactive", action="store_true")
+    parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.serve:
+        from indoor_pilot import serve
+
+        serve(SimulatedTrial)
+        return
     print("1/4 · Map a synthetic room. The real chassis is disabled.")
     with stack_for("mapping") as children:
         survey(children)
@@ -239,9 +317,15 @@ def main():
         print(post("save", {"map_id": MAP, "note": "Isolated synthetic room"}))
     mid = extend_and_rebuild() if args.full else MAP
     print("2/4 · Restart at the entrance and localize on", mid)
-    with stack_for("navigation", mid) as children:
-        navigate(children, mid)
-    print(f"SIMULATION PASS · {len(STOPS)} destinations · results in {home()}")
+    with stack_for("navigation", mid, client=args.client) as children:
+        if args.client:
+            client_check(children, mid, interactive=args.interactive)
+        else:
+            navigate(children, mid)
+    if args.interactive:
+        print(f"Interactive simulation closed · results in {home()}")
+    else:
+        print(f"SIMULATION PASS · {len(STOPS)} destinations · results in {home()}")
 
 
 if __name__ == "__main__":

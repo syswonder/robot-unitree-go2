@@ -8,6 +8,12 @@ missing_item() {
     printf '  missing  %s\n' "$1"
     missing=1
 }
+client=0
+case "${1:-}" in
+    --client) client=1 ;;
+    "") ;;
+    *) echo "Usage: ./go2 doctor [--client]" >&2; exit 2 ;;
+esac
 echo 'Build prerequisites'
 for cmd in git tar cmake g++ pkg-config protoc colcon cargo rustc uv bwrap flock; do
     command -v "$cmd" >/dev/null || missing_item "$cmd"
@@ -30,6 +36,18 @@ if [[ -r /opt/ros/humble/setup.bash ]]; then
 else
     missing_item 'ROS 2 Humble (/opt/ros/humble/setup.bash)'
 fi
+if (( client )); then
+    if command -v uv >/dev/null; then
+        if client_python="$(uv python find --no-project --offline --no-python-downloads "${GO2_CLIENT_PYTHON:->=3.11}" 2>/dev/null)" &&
+            "$client_python" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+            echo "  Client Python · $client_python"
+        else
+            missing_item 'Python >= 3.11 for Client (set GO2_CLIENT_PYTHON to the executable)'
+        fi
+    fi
+    /usr/bin/python3 -c 'from ctypes import CDLL; CDLL("libportaudio.so.2")' 2>/dev/null ||
+        missing_item 'libportaudio2 for desktop voice'
+fi
 if (( missing == 0 )); then echo '  OK · basic tools and ROS packages'; fi
 for cmd in ip tcpdump pkexec; do
     command -v "$cmd" >/dev/null || echo "  hardware calibration requires $cmd"
@@ -45,6 +63,17 @@ if [[ -f "$indoor/ready" ]]; then
     done
     [[ -r "$root/rbnx-build/unitree_ros2/install/setup.bash" ]] || missing_item 'Unitree messages'
     [[ -x "$root/packages/go2_motion_state_relay/.build/ros/install/go2_motion_state_relay/lib/go2_motion_state_relay/workstation_motion_state_relay" ]] || missing_item 'motion state relay'
+    if (( client )); then
+        for file in bin/robonix-liaison client/bin/python \
+            services/robonix-client/src/robonix_client/static/index.html \
+            services/primitive-audio-client-bridge-rbnx/rbnx-build/venv/bin/python \
+            services/robonix/services/speech/rbnx-build/venv/bin/python \
+            services/robonix/services/speech/rbnx-build/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/.verified.json; do
+            [[ -f "$indoor/$file" ]] || missing_item "$file (run ./go2 setup --client)"
+        done
+        grep -q 'NavigateThroughPoses' "$indoor/services/service-navigation-rbnx/rbnx-build/codegen/proto_gen/navigation_pb2.py" 2>/dev/null ||
+            missing_item 'continuous navigation bindings (re-run setup)'
+    fi
     if (( missing == 0 )); then echo '  OK · build artifacts present'; fi
 else
     echo '  not built here yet · run ./go2 setup'
