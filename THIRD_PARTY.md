@@ -31,8 +31,10 @@ does not bundle compiled upstream services or SLAM libraries.
 
 | Source | Local change | Upstream notice |
 |---|---|---|
-| syswonder/robonix | CLI, Atlas, Soma and IDL tools built at the specified revision | MulanPSL-2.0, upstream LICENSE |
+| syswonder/robonix | CLI, Atlas, Soma, Liaison and IDL tools. Private through-poses contract and local voice profile | MulanPSL-2.0, upstream LICENSE |
+| syswonder/robonix-client | Optional unmodified desktop UI downloaded at setup | Upstream source tree and contribution guidelines. No Client code or assets bundled here |
+| syswonder/primitive-audio-client-bridge-rbnx | Optional unmodified audio provider | MulanPSL-2.0, package manifest |
 | syswonder/service-map-rbnx | Host lifecycle, localization, web view and scan input | MulanPSL-2.0, package manifest and file headers |
-| syswonder/service-navigation-rbnx | Native executor shutdown and staged Go2 idle velocity handling | Apache-2.0, package manifest |
+| syswonder/service-navigation-rbnx | Native executor shutdown, staged Go2 idle handling and shared through-poses execution | Apache-2.0, package manifest |
 | syswonder/service-pcld2lscan-rbnx | Converter lifecycle integration | Apache-2.0, package manifest |
 | SteveMacenski/slam_toolbox | Rotation admission and local continuation matches | Upstream LICENSE (LGPL 2.1) and individual notices. Mapper.cpp carries the SRI International 2010 LGPL 3.0-or-later notice. slam_toolbox_common.cpp retains notices from Simbe Robotics and Samsung Research America and its original license header. |

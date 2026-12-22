@@ -30,5 +30,15 @@
   "slam_toolbox": {
     "repo": "SteveMacenski/slam_toolbox",
     "commit": "8293d21fe5c816d0405e0cc1f3eb46c70659c267"
+  },
+  "robonix-client": {
+    "repo": "syswonder/robonix-client",
+    "commit": "093734ff5f92059bbf548d41f4f02da50032c5a2",
+    "optional": "client"
+  },
+  "primitive-audio-client-bridge-rbnx": {
+    "repo": "syswonder/primitive-audio-client-bridge-rbnx",
+    "commit": "837623138324292f25234bb4ecccba8848d090a6",
+    "optional": "client"
   }
 }

@@ -48,6 +48,10 @@ def native_manifest(package):
     for cap in native["capabilities"]:
         if cap["name"].endswith("/driver"):
             cap.update(name="robonix/lifecycle/driver", transport="grpc")
+    if package.name == "service-navigation-rbnx":
+        native["capabilities"].append(
+            dict(name="robonix/service/navigation/navigate/through", transport="grpc")
+        )
     if package.name == "service-map-rbnx":
         # These contracts are registered on both transports by atlas_bridge.
         registered = {c["name"] for c in native["capabilities"]}
@@ -121,10 +125,12 @@ def robot_files():
     return [Path(os.fsdecode(rel)) for rel in raw.split(b"\0") if rel]
 
 
-def stage(mirror):
+def stage(mirror, client=False):
     dest = home() / "services"
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     for name in [k for k in SOURCES if "/" not in k] + ["robot-unitree-go2"]:
+        if SOURCES.get(name, {}).get("optional") == "client" and not client:
+            continue
         robot = name == "robot-unitree-go2"
         key = hashlib.sha256(b"go2-indoor-source-v1")
         if not robot:
@@ -178,6 +184,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sources", type=Path, help="Parent of local Git mirrors (no downloads for these sources)"
     )
+    parser.add_argument("--client", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
-    stage(args.sources)
+    stage(args.sources, args.client)

@@ -35,6 +35,26 @@ Record named map poses with `./go2 mark`. Use `./go2 plan` to preview an ordered
 route without enabling motion. This coordinate workflow does not require the
 optional semantic skill.
 
+### Robonix Client · 文字与语音导航
+
+已按上面的命令部署过，可以继续使用原来的地图、目标点和命令行。需要在 Client 中说话或打字时，在同一个克隆中更新到最新 `main`，停止旧部署，再按[中文 Client 指南](deploy/indoor/README.md#用-client-说话或打字导航)开启可选组件。
+
+```bash
+./go2 doctor --client       # Also check Python 3.11+ and PortAudio
+./go2 setup --client        # Includes the regular indoor setup
+./go2 demo --interactive    # Open the two printed local URLs for chat and map
+./go2 demo --full --client  # Optional automated end-to-end simulation
+```
+
+Try “去房间” for one destination, “依次去入口、转角和房间” for three
+arrivals, or “经过入口和转角，最后到房间” for one continuous Nav2 action.
+Text and voice use the same saved names as `./go2 mark`. Prefix a request with
+“预览” to plan only. On the robot, `./go2 navigation MAP --client` starts in
+preview mode. Use `./go2 client` in a second terminal. Only the existing
+[attended procedure](deploy/indoor/README.md#执行与停车) enables execution.
+The indoor Pilot is scoped to navigation and leaves the following standalone
+semantic deployment unchanged.
+
 ## Semantic voice navigation
 
 The supported semantic task shape is:

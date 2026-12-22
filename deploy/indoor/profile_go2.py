@@ -19,7 +19,7 @@ from go2_chassis.staged_nav2_permit import STAGED_NAV2_ACK
 sys.path.pop(0)
 
 
-def render(folder, kind, interface, mid="", supervised=False):
+def render(folder, kind, interface, mid="", supervised=False, client=False):
     if kind not in ("mapping", "continue", "navigation", "prebuild"):
         raise ValueError("Unsupported indoor profile")
     if kind in ("navigation", "continue"):
@@ -158,7 +158,7 @@ def render(folder, kind, interface, mid="", supervised=False):
         )
         services.append(package("nav2", sources / "service-navigation-rbnx", native))
     services.append(package("client_gateway", core / "services/client_gateway", None))
-    return dict(
+    manifest = dict(
         manifestVersion=1,
         name="go2-indoor-" + kind,
         system=dict(
@@ -179,6 +179,50 @@ def render(folder, kind, interface, mid="", supervised=False):
         env=env,
     )
 
+    if client:
+        if kind not in ("prebuild", "navigation"):
+            raise ValueError("--client is for indoor navigation")
+        manifest["system"]["liaison"] = dict(listen="127.0.0.1:50081")
+        # Client owns the workstation microphone. The ROS deployment only
+        # sees the reverse audio bridge on the loopback interface.
+        manifest["primitive"].append(
+            dict(
+                name="audio_client_bridge",
+                path=str(sources / "primitive-audio-client-bridge-rbnx"),
+                config=dict(transport="reverse", listen_host="127.0.0.1", listen_port=60002),
+            )
+        )
+        services.append(
+            dict(
+                name="speech",
+                path=str(core / "services/speech"),
+                config=dict(
+                    speech_backend="custom",
+                    speech_asr_stream_backend_class="__main__:SherpaStreamingBackend",
+                    disable_whisper=True,
+                    sherpa_asr_threads=2,
+                    sherpa_asr_provider="cpu",
+                    default_speaker_provider_id="audio_client_bridge",
+                ),
+            )
+        )
+        env.update(
+            GO2_INDOOR_HOME=str(home()),
+            GO2_INDOOR_LOCAL_ASR="1",
+            SPEECH_BACKEND="custom",
+            ROBONIX_PILOT_PROVIDER_ID="indoor_pilot",
+            RBNX_RUNTIME_PYTHON=os.environ.get(
+                "RBNX_RUNTIME_PYTHON", str(home() / "python/bin/python3")
+            ),
+        )
+        pilot = folder / "indoor_pilot"
+        pilot.mkdir()
+        (pilot / "package_manifest.yaml").write_bytes((HERE / "pilot_manifest.yaml").read_bytes())
+        services.append(
+            dict(name="indoor_pilot", path=str(pilot), config=dict(map_id=mid, execute=supervised))
+        )
+    return manifest
+
 
 def main():
     os.umask(0o077)
@@ -188,13 +232,14 @@ def main():
     parser.add_argument(
         "--supervised", action="store_true", help="Navigation only. No automatic arm or goal."
     )
+    parser.add_argument("--client", action="store_true")
     args = parser.parse_args()
     interface = "lo" if args.kind == "prebuild" else os.environ["GO2_NETWORK_INTERFACE"]
     runs = home() / "runs"
     runs.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir=runs, prefix=args.kind + "-"))
     try:
-        cfg = render(folder, args.kind, interface, args.map, args.supervised)
+        cfg = render(folder, args.kind, interface, args.map, args.supervised, args.client)
     except ValueError as exc:
         parser.error(str(exc))
     (folder / "robonix_manifest.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
