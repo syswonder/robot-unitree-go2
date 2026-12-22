@@ -870,6 +870,12 @@ class SafetyGuard {
     }
   }
 
+  // A mode change must not arm or clear a fault as a side effect.
+  bool CanPrepareMode(double now_sec) const {
+    return state_ == GuardState::kDisarmed && HealthFailure(now_sec, true).empty() &&
+           IsZero(command_);
+  }
+
   bool RequestArm(double now_sec, std::string *message) {
     if (!config_.allow_motion) {
       SetMessage(message, "allow_motion is false");

@@ -257,6 +257,8 @@ def run(args, targets, *, cancel=None, observe=None, trial_type=Trial):
         if args.execute and cancel is None:
             t.stdin_fd = sys.stdin.fileno()
             print("Supervised route. Type stop + Enter or press Ctrl+C to stop.", flush=True)
+        completed = False
+        failure = None
         try:
             end = time.monotonic() + 12
             while not t.planner.server_is_ready() or (
@@ -267,6 +269,7 @@ def run(args, targets, *, cancel=None, observe=None, trial_type=Trial):
                     raise TimeoutError("Waiting for Nav2 or the supervised chassis")
                 t.tick()
             route(t, stack, args.map, targets, args.execute, through=args.through)
+            completed = args.execute
             if not args.execute:
                 try:
                     write_preview(stream.name, state)
@@ -279,12 +282,15 @@ def run(args, targets, *, cancel=None, observe=None, trial_type=Trial):
             t.log("operator_stop", reason=str(exc))
             return 130
         except Exception as exc:
+            failure = exc
             t.log("error", reason=str(exc))
             raise
         finally:
-            errors = t.cleanup()
+            errors = t.cleanup(completed=completed)
             if errors:
-                raise RuntimeError(" / ".join(errors))
+                if failure is not None:
+                    errors.insert(0, str(failure))
+                raise RuntimeError(" / ".join(errors)) from failure
     return 0
 
 

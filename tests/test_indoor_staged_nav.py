@@ -7,12 +7,114 @@ from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/indoor"))
 import staged_nav as stage
 
 sys.path.pop(0)
+
+
+class ClassicReadback(unittest.TestCase):
+    def setUp(self):
+        self.now = 5.0
+        clock = patch.object(stage, "monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.c = stage.Chassis.__new__(stage.Chassis)
+        self.c.classic_client = Mock()
+        self.c.classic_type = Mock()
+        self.send = self.c.classic_client.call_async
+        self.send.return_value.result.return_value = NS(success=True, message="1")
+        self.log = Mock()
+
+    def feed(self, steps):
+        steps = iter(steps)
+
+        def tick():
+            self.now += 0.1
+            report = next(steps, None)
+            if report:
+                epoch, marker, mode = report
+                self.c.status_cb(NS(data=(
+                    f"DISARMED: idle; opaque_state_marker={marker}; "
+                    f"classic_epoch={epoch}; classic_walk={mode}"
+                )))
+
+        return tick
+
+    def test_ready_marker_skips_rpc(self):
+        self.c.prepare_classic(self.feed([(0, 2010, "ready")]), self.log)
+        self.send.assert_not_called()
+        self.assertFalse(self.log.call_args.kwargs["requested"])
+
+    def test_select_waits_for_new_epoch_and_stationary_readback(self):
+        tick = self.feed([
+            (0, 100, "waiting"), (0, 100, "selectable"), (0, 2010, "ready"),
+            (1, 100, "selectable"), (1, 2010, "waiting"), (1, 2010, "ready"),
+        ])
+        self.c.prepare_classic(tick, self.log)
+        self.send.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.log.call_args_list],
+                         ["classic_request", "classic_ack", "classic_ready"])
+        self.assertEqual(self.log.call_args.kwargs["elapsed_s"], 0.6)
+
+    def test_first_disarmed_report_can_precede_the_100(self):
+        tick = self.feed([
+            (4, 100, "selectable"), (5, 2010, "ready"),
+            (5, 100, "selectable"), (6, 2010, "ready"),
+        ])
+        self.send.return_value.result.return_value.message = "6"
+        self.c.prepare_classic(tick, self.log, release="5")
+        self.send.assert_called_once()
+        self.assertEqual(self.log.call_args.kwargs["phase"], "arrival")
+
+    def test_retained_mode_requires_a_later_report(self):
+        self.c.prepare_classic(self.feed([(5, 2010, "ready")] * 4), self.log, release="5")
+        self.send.assert_not_called()
+        self.assertGreaterEqual(self.log.call_args.kwargs["elapsed_s"], 0.25)
+
+    def test_ack_does_not_substitute_for_feedback_or_repeat_request(self):
+        tick = self.feed([(0, 100, "selectable")] + [(1, 100, "selectable")] * 30)
+        with self.assertRaises(TimeoutError):
+            self.c.prepare_classic(tick, self.log)
+        self.send.assert_called_once()
+        self.assertEqual(self.log.call_args.args[0], "classic_ack")
+
+    def test_lost_reply_and_stop_during_selection_cannot_reissue_or_arm(self):
+        self.send.return_value.done.return_value = False
+        with self.assertRaisesRegex(TimeoutError, "回执"):
+            self.c.prepare_classic(self.feed([(0, 100, "selectable")] * 30), self.log)
+        self.send.assert_called_once()
+        self.send.reset_mock()
+        initial = self.feed([(0, 100, "selectable")])
+
+        def cancel():
+            if self.send.called:
+                raise stage.EndSession("operator stop")
+            initial()
+
+        with self.assertRaises(stage.EndSession):
+            self.c.prepare_classic(cancel, self.log)
+        self.send.assert_called_once()
+        self.assertEqual(self.log.call_args.args[0], "classic_request")
+
+    def test_no_request_on_stale_status_session_change_or_stop(self):
+        for marker in [999, 2010]:
+            with self.subTest(marker=marker), self.assertRaises(RuntimeError):
+                self.c.prepare_classic(self.feed([(3, marker, "waiting")]), self.log)
+        with self.assertRaises(RuntimeError):
+            self.c.prepare_classic(self.feed([(4, 100, "selectable")]), self.log, release="3")
+        with self.assertRaises(stage.EndSession):
+            self.c.prepare_classic(Mock(side_effect=stage.EndSession), self.log)
+        self.send.assert_not_called()
+
+    def test_rejection_and_mismatched_epoch_fail_immediately(self):
+        for success, message in [(False, "denied"), (True, "0"), (True, "5")]:
+            self.send.return_value.result.return_value = NS(success=success, message=message)
+            with self.subTest(reply=message), self.assertRaises(RuntimeError):
+                self.c.prepare_classic(self.feed([(0, 100, "selectable")]), self.log)
+        self.assertEqual(self.send.call_count, 3)
 
 
 class Stages(unittest.TestCase):
@@ -112,8 +214,47 @@ class Stages(unittest.TestCase):
         t.rpc.start.future.assert_not_called()
         t.chassis.set_arm.assert_not_called()
 
+    def test_unconfirmed_mode_never_arms_or_dispatches(self):
+        t = self.trial()
+        t.chassis.status = "DISARMED: idle; opaque_state_marker=100; classic_epoch=0"
+        t.chassis.prepare_classic.side_effect = TimeoutError("no feedback")
+        with self.assertRaisesRegex(RuntimeError, "未下发行走目标"):
+            t.go(1, ExitStack())
+        self.assertEqual(t.cleanup(), [])
+        t.chassis.set_arm.assert_not_called()
+        t.rpc.start.future.assert_not_called()
+
+    def test_restore_requires_arrival_release_and_no_cancel(self):
+        for complete, clean, cancel in [
+            (False, True, False), (True, False, False), (True, True, True), (True, True, False),
+        ]:
+            with self.subTest(complete=complete, clean=clean, cancel=cancel):
+                t = self.trial()
+                t.armed = t.own_arm = True
+                t.chassis.set_arm.side_effect = None
+                t.chassis.set_arm.return_value = "ok; classic_release=8" if clean else "ok"
+                if cancel:
+                    t.stop.set()
+                self.assertEqual(t.cleanup(completed=complete), [])
+                self.assertFalse(t.armed)
+                if complete and clean and not cancel:
+                    t.chassis.prepare_classic.assert_called_once_with(t.tick, t.log, release="8")
+                else:
+                    t.chassis.prepare_classic.assert_not_called()
+
+    def test_unconfirmed_after_arrival_is_reported_without_a_second_arm(self):
+        t = self.trial()
+        t.armed = t.own_arm = True
+        t.chassis.set_arm.side_effect = None
+        t.chassis.set_arm.return_value = "ok; classic_release=5"
+        t.chassis.prepare_classic.side_effect = TimeoutError("no 2010")
+        self.assertEqual(t.cleanup(completed=True), [])
+        t.chassis.set_arm.assert_called_once_with(False, t.spin)
+        t.log.assert_any_call("classic_unconfirmed", phase="arrival", reason="no 2010")
+
     def test_success_holds_same_arm_for_next_stage(self):
         t = self.trial()
+        t.chassis.status += " classic_epoch=0; classic_walk=ready"
         t.go(1, ExitStack())
         self.assertTrue(t.armed)
         self.assertEqual(t.run_id, "")
@@ -125,6 +266,7 @@ class Stages(unittest.TestCase):
         ]
         t.go(2, ExitStack())
         self.assertEqual(t.chassis.set_arm.call_count, 1)
+        t.chassis.prepare_classic.assert_called_once_with(t.tick, t.log)
         self.assertEqual(t.cleanup(), [])
         self.assertEqual(t.chassis.set_arm.call_args.args[0], False)
         t.rpc.cancel.assert_not_called()

@@ -5,6 +5,7 @@
 #include <limits>
 #include <string>
 
+#include "go2_chassis/classic_walk.hpp"
 #include "go2_chassis/daemon_core.hpp"
 #include "go2_chassis/motion_timing.hpp"
 #include "go2_chassis/protocol.hpp"
@@ -1119,6 +1120,113 @@ void TestNavigationZeroHoldPreservesEmergencyStops() {
   assert(legacy_client.move_calls == 0 && legacy_client.stop_calls == 1);
 }
 
+void TestDisarmedClassicReadback() {
+  using Readback = go2_chassis::ClassicWalkReadback;
+  using State = Readback::State;
+  Readback gait;
+  auto sample = [&](int ms, std::uint32_t marker, double v = 0, double w = 0) {
+    const double t = 1.0 + ms * 0.001;
+    gait.Observe(ms * 1'000'000ULL, t, marker, v, w);
+    return gait.Get(t);
+  };
+  assert(sample(10, 2010) == State::kWaiting);
+  assert(sample(50, 2010) == State::kWaiting);
+  assert(sample(90, 2010) == State::kReady);
+  // Six real samples of 100 can fit in a 20 ms transient.
+  for (int i = 0; i < 6; ++i) {
+    assert(sample(100 + i * 4, 100) == State::kWaiting);
+  }
+  assert(sample(124, 2010) == State::kWaiting);
+  gait.Reset(300'000'000ULL);
+  assert(sample(150, 2010) == State::kWaiting);
+  assert(sample(300, 2010) == State::kWaiting);
+  assert(sample(310, 100) == State::kWaiting);
+  assert(sample(310, 100) == State::kWaiting);
+  assert(sample(400, 100) == State::kWaiting);
+  assert(sample(410, 100) == State::kSelectable);
+  assert(gait.Get(1.7) == State::kWaiting);
+  assert(sample(720, 100) == State::kWaiting);
+  assert(sample(770, 100) == State::kWaiting);
+  assert(sample(820, 100, 0.15) == State::kWaiting);
+  assert(sample(850, 100) == State::kWaiting);
+  assert(sample(890, 100) == State::kWaiting);
+  assert(sample(940, 100, 0, -0.4) == State::kWaiting);
+  assert(sample(975, 100) == State::kWaiting);
+  assert(sample(1010, 100) == State::kWaiting);
+  assert(sample(1070, 1002) == State::kWaiting);
+  assert(sample(1100, 2010, 0, std::numeric_limits<double>::quiet_NaN()) ==
+         State::kWaiting);
+
+  go2_chassis::GuardConfig limits;
+  limits.allow_motion = true;
+  limits.allowed_modes = {0};
+  go2_chassis::SafetyGuard guard(limits);
+  assert(!guard.CanPrepareMode(1.0));
+  guard.UpdateRobotState(1.0, 0, true);
+  guard.UpdateCommand(1.0, {0.1, 0, 0});
+  assert(!guard.CanPrepareMode(1.0));
+  guard.UpdateCommand(1.0, {});
+  assert(guard.CanPrepareMode(1.0));
+  assert(!guard.CanPrepareMode(2.0));
+  assert(guard.RequestArm(1.1, nullptr));
+  assert(!guard.CanPrepareMode(1.1));
+  guard.ForceFault("operator");
+  assert(!guard.CanPrepareMode(1.1));
+}
+
+void TestClassicWalkOnDemand() {
+  using namespace go2_chassis;
+  DaemonConfig cfg;
+  cfg.allow_motion = true;
+  cfg.repeatable_arm = true;
+  cfg.prepare_classic_walk = true;
+  cfg.hold_navigation_zero = true;
+  FakeSportClient client;
+  DaemonCore core(cfg, client);
+  std::uint64_t sequence = 0, now = 1'000'000'000;
+  auto call = [&](CommandOp op) {
+    ++now;
+    return static_cast<ReplyCode>(core.Handle(
+        MakeCommand(op, ++sequence, now, 100'000'000ULL), now).code);
+  };
+  // The owner only requests a change when the current marker is 100.
+  assert(call(CommandOp::kRestoreClassicWalk) == ReplyCode::kOk);
+  assert(!core.armed() && !core.moving());
+  assert(client.classic_walk_calls == 1 && client.classic_walk_enabled);
+  core.OnDisconnect();
+  assert(client.stop_calls == 0);
+  for (int run = 0; run < 2; ++run) {
+    assert(call(CommandOp::kArm) == ReplyCode::kOk);
+    assert(call(CommandOp::kRestoreClassicWalk) == ReplyCode::kFaultLatched);
+    assert(call(CommandOp::kHoldZero) == ReplyCode::kOk);
+    assert(call(CommandOp::kDisarm) == ReplyCode::kOk);
+    assert(client.classic_walk_calls == 1);
+    assert(client.stop_calls == run + 1);
+  }
+  client.classic_walk_result = -1;
+  assert(call(CommandOp::kRestoreClassicWalk) == ReplyCode::kSdkError);
+  assert(!core.armed() && !core.moving() && !core.faulted());
+  assert(client.classic_walk_calls == 2);
+  assert(call(CommandOp::kArm) == ReplyCode::kOk);
+  client.stop_result = -1;
+  assert(call(CommandOp::kDisarm) == ReplyCode::kSdkError);
+  assert(core.stop_unconfirmed());
+  assert(call(CommandOp::kRestoreClassicWalk) == ReplyCode::kFaultLatched);
+  assert(client.classic_walk_calls == 2);
+
+  for (int mode = 0; mode < 3; ++mode) {
+    auto disabled = cfg;
+    if (mode == 0) disabled.allow_motion = false;
+    if (mode == 1) disabled.repeatable_arm = false;
+    if (mode == 2) disabled.prepare_classic_walk = false;
+    DaemonCore other(disabled, client);
+    assert(other.Handle(MakeCommand(CommandOp::kRestoreClassicWalk,
+                                   1, now, 100'000'000ULL), now).code ==
+           static_cast<int>(ReplyCode::kMotionDisabled));
+    assert(client.classic_walk_calls == 2);
+  }
+}
+
 void TestClassicWalkPreservationUsesASeparateCleanPhase() {
   constexpr std::uint64_t now = 8'000'000'000ULL;
   go2_chassis::DaemonConfig config;
@@ -1320,6 +1428,8 @@ int main() {
   TestDaemonCannotArmWithoutClientPreflight();
   TestDaemonDefenseInDepthAndWatchdog();
   TestNavigationZeroHoldPreservesEmergencyStops();
+  TestDisarmedClassicReadback();
+  TestClassicWalkOnDemand();
   TestClassicWalkPreservationUsesASeparateCleanPhase();
   TestStagedNav2DaemonEnvelopeStopsAndDisarms();
   std::cout << "protocol_guard_test: PASS\n";
